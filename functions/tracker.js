@@ -90,6 +90,22 @@ function formatMinutes(milliseconds) {
     return Math.max(1, Math.ceil(milliseconds / 60_000));
 }
 
+// games.roblox.com hides private universes behind generic placeholders. The
+// cookie-free v2 places endpoint (the one used for update detection) still
+// returns the real root-place name, so use it as the display-name fallback.
+function isPlaceholderName(value) {
+    const normalized = typeof value === "string" ? value.trim().toUpperCase() : "";
+    return normalized === "" ||
+        normalized === "[TITLE UNAVAILABLE]" ||
+        normalized === "[UNKNOWN]";
+}
+
+function resolveGameName(gamesName, rootPlaceName) {
+    if (!isPlaceholderName(gamesName)) return gamesName;
+    if (!isPlaceholderName(rootPlaceName)) return rootPlaceName;
+    return gamesName || rootPlaceName || "Unavailable game";
+}
+
 function getUpdateBatchWindowMs() {
     const value = Number(TRACKER.updateBatchWindowMs);
     return Number.isFinite(value) && value > 0 ? value : 5 * 60 * 1000;
@@ -166,6 +182,7 @@ async function checkTracker(client, game) {
         }, {});
         const rootPlace = places.find(place => place.isRootPlace === true);
         const latestRootUpdate = rootPlace?.updated || null;
+        const gameName = resolveGameName(gameData.name, rootPlace?.name);
 
         let record = lastAnnouncedVisits[universeId] || {};
         let hasChanges = false;
@@ -196,8 +213,8 @@ async function checkTracker(client, game) {
             channelCache.set(channelId, channel);
         }
 
-        if (record.name !== gameData.name) {
-            record.name = gameData.name;
+        if (record.name !== gameName) {
+            record.name = gameName;
             hasChanges = true;
         }
         if (typeof record.lastVisit === "undefined") {

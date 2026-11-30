@@ -28,6 +28,7 @@ const {
 } = require("./config.js");
 const { setDiscordBotName } = require("./bot/name.js");
 const { startTracker } = require("./functions/tracker.js");
+const { startEventTracker } = require("./functions/eventTracker.js");
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 
@@ -274,7 +275,8 @@ client.on("messageReactionAdd", async (reaction, user) => {
 
 client.on("interactionCreate", handleInteraction);
 
-// The tracker shares this client and registers its own ready/interval handlers.
+// The trackers share this client and register their own ready/interval handlers.
 startTracker(client);
+startEventTracker(client);
 
 client.login(DISCORD_TOKEN);

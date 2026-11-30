@@ -52,6 +52,19 @@ const TRACKER = {
     intervalMs: 3 * 60 * 1000,
 };
 
+// Event tracker. It polls Roblox's public virtual-events endpoint and posts
+// Discord Components V2 announcements. By default it reuses TRACKER's role and
+// distribution; override either here to send events somewhere else.
+const EVENT_TRACKER = {
+    enabled: true,
+    visibility: "public",
+    lookaheadDays: 365,
+    pastEventGraceDays: 7,
+    createDiscordEvents: true,
+    intervalMs: 5 * 60 * 1000,
+    maxPages: 10,
+};
+
 const INLINE_TEXT = true;
 
 const EMOJIS = {
@@ -94,6 +107,7 @@ module.exports = {
     WIKI_MAP: typeof WIKI_MAP !== "undefined" ? WIKI_MAP : undefined,
     COMMANDS,
     TRACKER,
+    EVENT_TRACKER,
     INLINE_TEXT,
     EMOJIS,
     WEB_SERVER,

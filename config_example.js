@@ -43,6 +43,23 @@ const TRACKER = {
     updatePingAfterMs: 24 * 60 * 60 * 1000,
     intervalMs: 3 * 60 * 1000,
 };
+
+// Event tracker (public, cookie-free virtual-events endpoint). Reuses TRACKER's
+// role and distribution unless overridden below.
+const EVENT_TRACKER = {
+    enabled: true,
+    // roleId: "DISCORD_ROLE_ID", // defaults to TRACKER.roleId
+    // distribution: { "DISCORD_CHANNEL_ID": ["ROBLOX_UNIVERSE_ID"] }, // defaults to TRACKER.distribution
+    visibility: "public",
+    // endsBefore: "2030-11-30", // defaults to today + lookaheadDays
+    lookaheadDays: 365,
+    pastEventGraceDays: 7,
+    // Create External Discord scheduled events (needs "Create Events" permission).
+    createDiscordEvents: false,
+    intervalMs: 5 * 60 * 1000,
+    maxPages: 10,
+};
+
 // Enable or disable inline wiki syntax such as [[Page]] and {{Template}}.
 const INLINE_TEXT = true;
 
@@ -82,6 +99,7 @@ module.exports = {
     WIKI_MAP: typeof WIKI_MAP !== "undefined" ? WIKI_MAP : undefined,
     COMMANDS,
     TRACKER,
+    EVENT_TRACKER,
     INLINE_TEXT,
     EMOJIS,
     WEB_SERVER,
