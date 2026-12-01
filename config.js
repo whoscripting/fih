@@ -63,6 +63,9 @@ const EVENT_TRACKER = {
     createDiscordEvents: true,
     intervalMs: 5 * 60 * 1000,
     maxPages: 10,
+    // 429/5xx retry attempts and delay between universes in one poll.
+    fetchRetryAttempts: 3,
+    requestStaggerMs: 750,
 };
 
 const INLINE_TEXT = true;

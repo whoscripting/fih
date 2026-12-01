@@ -16,6 +16,11 @@ let state = {};
 const activeChecks = new Set();
 const channelCache = new Map();
 let scheduledEventsWarningShown = false;
+const guildsCache = { at: 0, value: [] };
+const scheduledEventsCache = new Map();
+const thumbnailUrlCache = new Map();
+const imageBufferCache = new Map();
+let cycleInProgress = false;
 
 function loadState() {
     if (!fs.existsSync(statePath)) {
@@ -30,10 +35,67 @@ function saveState() {
     fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
 }
 
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function retryDelayMs(response, attempt) {
+    const retryAfter = response?.headers?.get?.("retry-after");
+    if (retryAfter) {
+        const seconds = Number(retryAfter);
+        if (Number.isFinite(seconds)) return Math.max(1000, Math.min(60_000, seconds * 1000));
+        const date = Date.parse(retryAfter);
+        if (Number.isFinite(date)) return Math.max(1000, Math.min(60_000, date - Date.now()));
+    }
+    return Math.min(30_000, 500 * (2 ** (attempt - 1))) + Math.floor(Math.random() * 250);
+}
+
+// Roblox does not expose a client-side rate limiter, so retry 429/5xx with
+// backoff (honouring Retry-After) instead of spamming the endpoint every poll.
+async function fetchWithRetry(url, label = url) {
+    const attempts = Math.max(1, Math.min(5, Number(EVENT_TRACKER?.fetchRetryAttempts) || 3));
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        let response;
+        try {
+            response = await fetch(url);
+        } catch (error) {
+            if (attempt === attempts) throw error;
+            await sleep(retryDelayMs(null, attempt));
+            continue;
+        }
+        if (response.ok) return response;
+        if ((response.status === 429 || response.status >= 500) && attempt < attempts) {
+            const delay = retryDelayMs(response, attempt);
+            console.warn(
+                `[event tracker] ${response.status} from ${label}; retrying in ${Math.ceil(delay / 1000)}s ` +
+                `(${attempt}/${attempts})`
+            );
+            await sleep(delay);
+            continue;
+        }
+        throw new Error(`${response.status} ${response.statusText} (${url})`);
+    }
+}
+
 async function fetchJson(url) {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText} (${url})`);
+    const response = await fetchWithRetry(url);
     return response.json();
+}
+
+async function getGuildsCached(client) {
+    if (Date.now() - guildsCache.at < 60_000 && guildsCache.value.length) return guildsCache.value;
+    const guilds = await client.guilds.fetch();
+    guildsCache.value = [...guilds.values()];
+    guildsCache.at = Date.now();
+    return guildsCache.value;
+}
+
+async function fetchScheduledEventsCached(guild) {
+    const cached = scheduledEventsCache.get(guild.id);
+    if (cached && Date.now() - cached.at < 60_000) return cached.value;
+    const events = await guild.scheduledEvents.fetch();
+    scheduledEventsCache.set(guild.id, { at: Date.now(), value: events });
+    return events;
 }
 
 // Distribution entries can be a plain universe ID string or an object with an
@@ -96,6 +158,14 @@ function getPastEventGraceDays() {
     return Number.isFinite(value) && value >= 0 ? value : 7;
 }
 
+function getEndsAfter() {
+    if (typeof EVENT_TRACKER?.endsAfter === "string" && EVENT_TRACKER.endsAfter) {
+        return EVENT_TRACKER.endsAfter;
+    }
+    return new Date(Date.now() - getPastEventGraceDays() * 24 * 60 * 60 * 1000)
+        .toISOString().slice(0, 10);
+}
+
 function isConfigured() {
     return getGames().length > 0;
 }
@@ -103,8 +173,11 @@ function isConfigured() {
 // The public v2 endpoint is cursor-paginated (`limit` + `cursor`) and returns
 // past events too, so follow cursors up to a safe cap and de-duplicate by id.
 async function fetchEvents(universeId) {
+    // Only request events that could still matter; without endsAfter the API
+    // returns the universe's entire history and burns through pages/rate limit.
     const params = new URLSearchParams({
         endsBefore: getEndsBefore(),
+        endsAfter: getEndsAfter(),
         visibility: EVENT_TRACKER?.visibility || "public",
         limit: "100"
     });
@@ -138,6 +211,8 @@ async function fetchEvents(universeId) {
 // API, which returns a direct rbxcdn image URL for that asset.
 async function getEventImageUrl(mediaId) {
     if (!mediaId) return null;
+    const key = String(mediaId);
+    if (thumbnailUrlCache.has(key)) return thumbnailUrlCache.get(key);
     try {
         const params = new URLSearchParams({
             assetIds: String(mediaId),
@@ -149,7 +224,9 @@ async function getEventImageUrl(mediaId) {
         const response = await fetchJson(`https://thumbnails.roblox.com/v1/assets?${params}`);
         const items = Array.isArray(response.data) ? response.data : [];
         const image = items.find(item => item.state === "Completed") || items[0];
-        return image?.imageUrl || null;
+        const url = image?.imageUrl || null;
+        if (url) thumbnailUrlCache.set(key, url);
+        return url;
     } catch (error) {
         console.warn(`Could not fetch event thumbnail ${mediaId}:`, error.message);
         return null;
@@ -160,14 +237,16 @@ async function getEventImageUrl(mediaId) {
 // rejected by Discord's image proxy. Downloading the PNG and attaching it
 // guarantees the thumbnail renders; fall back to the raw URL if that fails.
 async function downloadImage(url, label) {
+    if (imageBufferCache.has(url)) return imageBufferCache.get(url);
     try {
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`${response.status} ${response.statusText} (${url})`);
+        const response = await fetchWithRetry(url, label);
         const contentType = response.headers?.get?.("content-type") || "";
         const name = contentType.includes("jpeg") || contentType.includes("jpg")
             ? "event-thumbnail.jpg"
             : "event-thumbnail.png";
-        return { url, name, buffer: Buffer.from(await response.arrayBuffer()) };
+        const image = { url, name, buffer: Buffer.from(await response.arrayBuffer()) };
+        imageBufferCache.set(url, image);
+        return image;
     } catch (error) {
         console.warn(`Could not download ${label}:`, error.message);
         return { url, buffer: null };
@@ -183,6 +262,9 @@ async function getEventImage(mediaId) {
 // Events without a custom thumbnail (`thumbnails: null`) still get an image:
 // use the experience icon for the event's universe as a fallback.
 async function getUniverseIconImage(universeId) {
+    const key = `icon:${universeId}`;
+    const cached = thumbnailUrlCache.get(key);
+    if (cached) return downloadImage(cached, `icon for universe ${universeId}`);
     try {
         const params = new URLSearchParams({
             universeIds: String(universeId),
@@ -194,6 +276,7 @@ async function getUniverseIconImage(universeId) {
         const items = Array.isArray(response.data) ? response.data : [];
         const item = items.find(entry => entry.state === "Completed") || items[0];
         if (!item?.imageUrl) return null;
+        thumbnailUrlCache.set(key, item.imageUrl);
         return downloadImage(item.imageUrl, `icon for universe ${universeId}`);
     } catch (error) {
         console.warn(`Could not fetch icon for universe ${universeId}:`, error.message);
@@ -320,7 +403,7 @@ async function reconcileDiscordEvents(guild, events, record) {
     const mapping = record.discordEvents || (record.discordEvents = {});
     let existing;
     try {
-        existing = await guild.scheduledEvents.fetch();
+        existing = await fetchScheduledEventsCached(guild);
     } catch (error) {
         console.warn("Could not list Discord scheduled events:", error.message);
         return;
@@ -545,9 +628,29 @@ function startEventTracker(client) {
 
     client.once("ready", () => {
         loadState();
-        const games = getGames();
-        games.forEach(game => checkEventTracker(client, game));
-        setInterval(() => games.forEach(game => checkEventTracker(client, game)), getIntervalMs());
+
+        // Stagger universes instead of firing them all at the same instant,
+        // and never start a new cycle while retries from the last one are pending.
+        const runCycle = async () => {
+            if (cycleInProgress) return;
+            cycleInProgress = true;
+            try {
+                const games = getGames();
+                const configuredStagger = Number(EVENT_TRACKER?.requestStaggerMs);
+                const stagger = Number.isFinite(configuredStagger) && configuredStagger >= 0
+                    ? configuredStagger
+                    : 750;
+                for (const game of games) {
+                    await checkEventTracker(client, game);
+                    if (stagger) await sleep(stagger);
+                }
+            } finally {
+                cycleInProgress = false;
+            }
+        };
+
+        runCycle();
+        setInterval(runCycle, getIntervalMs());
     });
 }
 

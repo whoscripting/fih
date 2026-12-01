@@ -58,6 +58,8 @@ const EVENT_TRACKER = {
     createDiscordEvents: false,
     intervalMs: 5 * 60 * 1000,
     maxPages: 10,
+    fetchRetryAttempts: 3,
+    requestStaggerMs: 750,
 };
 
 // Enable or disable inline wiki syntax such as [[Page]] and {{Template}}.
