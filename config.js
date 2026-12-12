@@ -50,9 +50,9 @@ const WIKIS = {
     },
     "ru": {
         name: "Russian DOORS Wiki",
-        baseUrl: "https://rudoorswiki.miraheze.org",
-        apiEndpoint: "https://rudoorswiki.miraheze.org/w/api.php",
-        articlePath: "https://rudoorswiki.miraheze.org/",
+        baseUrl: "https://ru.doorsgame.wiki",
+        apiEndpoint: "https://ru.doorsgame.wiki/w/api.php",
+        articlePath: "https://ru.doorsgame.wiki/",
         prefix: "ru"
     }
 };
