@@ -17,13 +17,55 @@ const WIKIS = {
         apiEndpoint: "https://zh.doorsgame.wiki/w/api.php",
         articlePath: "https://zh.doorsgame.wiki/",
         prefix: "zh",
-        emoji: "1557256172782878780"
+        emoji: "1581356572523896982"
+    },
+    "pt-br": {
+        name: "Portuguese DOORS Wiki",
+        baseUrl: "https://pt-br.doorsgame.wiki",
+        apiEndpoint: "https://pt-br.doorsgame.wiki/w/api.php",
+        articlePath: "https://pt-br.doorsgame.wiki/",
+        prefix: "pt-br",
+        emoji: "1581356569222717591"
+    },
+    "fr": {
+        name: "French DOORS Wiki",
+        baseUrl: "https://fr.doorsgame.wiki",
+        apiEndpoint: "https://fr.doorsgame.wiki/w/api.php",
+        articlePath: "https://fr.doorsgame.wiki/",
+        prefix: "fr"
+    },
+    "pl": {
+        name: "Polish DOORS Wiki",
+        baseUrl: "https://pl.doorsgame.wiki",
+        apiEndpoint: "https://pl.doorsgame.wiki/w/api.php",
+        articlePath: "https://pl.doorsgame.wiki/",
+        prefix: "pl"
+    },
+    "de": {
+        name: "German DOORS Wiki",
+        baseUrl: "https://de.doorsgame.wiki",
+        apiEndpoint: "https://de.doorsgame.wiki/w/api.php",
+        articlePath: "https://de.doorsgame.wiki/",
+        prefix: "de"
+    },
+    "ru": {
+        name: "Russian DOORS Wiki",
+        baseUrl: "https://rudoorswiki.miraheze.org",
+        apiEndpoint: "https://rudoorswiki.miraheze.org/w/api.php",
+        articlePath: "https://rudoorswiki.miraheze.org/",
+        prefix: "ru"
     }
 };
 
 // Map a channel or category ID to a wiki.
 const WIKI_MAP = {
-    "1018420502286581815": "en"
+    "1018420502286581815": "en",
+    "1581110918295720158": "zh",
+    "1581111152950124615": "pt-br",
+    "1581111306998784040": "fr",
+    "1581111429992423604": "pl",
+    "1581111522585874562": "de",
+    "1581347560524619937": "ru"
 };
 
 // Enable or disable slash commands. Disabled commands are not registered with Discord.
