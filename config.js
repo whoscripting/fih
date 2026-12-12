@@ -77,6 +77,15 @@ const COMMANDS = {
     user: true,
     random: true,
     tracker: true,
+    upload: true,
+};
+
+const UPLOAD = {
+    guildId: "1018420500839530536",
+    pendingTtlMs: 15 * 60 * 1000,
+    maxFileBytes: 100 * 1024 * 1024,
+    maxTotalBytes: 200 * 1024 * 1024,
+    sessionTtlMs: 10 * 60 * 1000,
 };
 
 // The tracker is enabled by COMMANDS.tracker. These values are kept here so
@@ -151,6 +160,7 @@ module.exports = {
     WIKIS,
     WIKI_MAP: typeof WIKI_MAP !== "undefined" ? WIKI_MAP : undefined,
     COMMANDS,
+    UPLOAD,
     TRACKER,
     EVENT_TRACKER,
     INLINE_TEXT,

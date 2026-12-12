@@ -1,0 +1,1141 @@
+const path = require("path");
+const crypto = require("crypto");
+
+const {
+    COMMANDS,
+    WIKIS,
+    UPLOAD
+} = require("../config.js");
+const { fetch, assertJsonResponse } = require("../functions/utils.js");
+const { getBotUserAgent } = require("./name.js");
+
+const {
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    CheckboxGroupBuilder,
+    FileUploadBuilder,
+    LabelBuilder,
+    MessageFlags,
+    ModalBuilder,
+    StringSelectMenuBuilder,
+    TextInputBuilder,
+    TextInputStyle
+} = require("discord.js");
+
+let sharp = null;
+try { sharp = require("sharp"); } catch (err) { console.warn("uploadfile: sharp not installed."); }
+
+const COMMAND_NAME = "upload";
+const UPLOAD_MODAL_ID = "upload:modal";
+const MODIFICATIONS_MODAL_PREFIX = "upload:modsmodal:";
+
+const WIKI_OPTION_DESCRIPTION = "When uploading to the English DOORS Wiki, it will be relayed to all international wikis.";
+const LICENSE_DESCRIPTION = "By default, it will use the unknown license template.";
+const SUMMARY_DESCRIPTION = "Make it concise and brief. Line breaks supported. Do not add nonsensical information or spam.";
+
+const LICENSES = [
+    { value: "LSPLASH", label: "LSPLASH", description: "Screenshot, video, or other asset from the game" },
+    { value: "CC-BY-SA", label: "CC-BY-SA", description: "Typically used when reuploading from Fandom wikis" },
+    { value: "CC-BY-NC-SA", label: "CC-BY-NC-SA", description: "Creative Commons Attribution-NonCommercial-ShareAlike" },
+    { value: "Public domain", label: "Public domain", description: "Ineligible for copyright or released into the public domain" },
+    { value: "Google Material Symbols", label: "Google Material Symbols", description: "Google Material Symbols, licensed under Apache 2.0" },
+    { value: "Copyright", label: "Copyright", description: "Typically used for your own files" },
+    { value: "Unknown", label: "Unknown", description: "Unlicensed, or you are not sure of the license", default: true }
+];
+
+const MODIFICATIONS = [
+    { value: "crop", label: "Crop empty space" },
+    { value: "square", label: "Square" },
+    { value: "monochrome", label: "Set monochrome" },
+    { value: "flip-horizontal", label: "Flip horizontal" },
+    { value: "flip-vertical", label: "Flip vertical" },
+    { value: "rotate-90", label: "Rotate 90°" },
+    { value: "rotate-180", label: "Rotate 180°" },
+    { value: "rotate-270", label: "Rotate 270°" }
+];
+
+const LICENSE_VALUES = new Set(LICENSES.map(o => o.value));
+const MODIFICATION_LABELS = new Map(MODIFICATIONS.map(o => [o.value, o.label]));
+const MODIFICATION_VALUES = new Set(MODIFICATIONS.map(o => o.value));
+
+const pendingUploads = new Map();
+const sessionCache = new Map();
+
+class UploadError extends Error {}
+
+const uploadCommand = {
+    name: COMMAND_NAME,
+    description: "Upload a file to the DOORS wikis",
+    integrationTypes: [0],
+    contexts: [0],
+    options: []
+};
+
+async function registerUploadCommand(client) {
+    if (COMMANDS.upload === false) return;
+
+    const guildId = UPLOAD?.guildId;
+    if (!guildId) {
+        console.warn("uploadfile: UPLOAD.guildId is not configured.");
+        return;
+    }
+
+    try {
+        const guild = await client.guilds.fetch(guildId);
+        const existing = await guild.commands.fetch();
+        const current = existing.find(command => command.name === COMMAND_NAME);
+
+        if (current) {
+            await current.edit(uploadCommand);
+        } else {
+            await guild.commands.create(uploadCommand);
+        }
+
+        console.log(`✅ Registered /${COMMAND_NAME} in ${guild.name}.`);
+    } catch (err) {
+        console.error(`Failed to register /${COMMAND_NAME} in ${guildId}:`, err);
+    }
+}
+
+async function handleUploadInteraction(interaction) {
+    if (interaction.isChatInputCommand() && interaction.commandName === COMMAND_NAME) {
+        await handleUploadCommand(interaction);
+        return true;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId === UPLOAD_MODAL_ID) {
+        await handleUploadModal(interaction);
+        return true;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith(MODIFICATIONS_MODAL_PREFIX)) {
+        await handleModificationsModal(interaction);
+        return true;
+    }
+
+    if (interaction.isButton() && interaction.customId.startsWith("upload:")) {
+        await handleUploadButton(interaction);
+        return true;
+    }
+
+    return false;
+}
+
+async function handleUploadCommand(interaction) {
+    if (interaction.guildId !== UPLOAD?.guildId) {
+        return interaction.reply({
+            content: "This command is not available in this server.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    if (!hasAnyUploadCredentials()) {
+        return interaction.reply({
+            content: "Uploads are not configured yet. Set WIKI_BOT_USERNAME and WIKI_BOT_PASSWORD in the bot environment.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    try {
+        await interaction.showModal(buildUploadModal());
+    } catch (err) {
+        console.error("Failed to open /upload modal:", err);
+        const payload = {
+            content: "Could not open the upload form. Please try again.",
+            flags: MessageFlags.Ephemeral
+        };
+        if (interaction.replied || interaction.deferred) {
+            await interaction.followUp(payload).catch(() => {});
+        } else {
+            await interaction.reply(payload).catch(() => {});
+        }
+    }
+}
+
+function buildUploadModal() {
+    const wikiSelect = new StringSelectMenuBuilder()
+        .setCustomId("upload:wiki")
+        .setPlaceholder("Choose a wiki")
+        .setRequired(true)
+        .addOptions(Object.entries(WIKIS).map(([key, wiki]) => ({
+            label: wiki.name,
+            value: key,
+            description: key === "en" ? "Relayed to all international DOORS wikis" : "Upload only to this wiki"
+        })));
+
+    const filenameInput = new TextInputBuilder()
+        .setCustomId("upload:filename")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setMaxLength(240)
+        .setPlaceholder("optional filename (auto-generated if omitted)");
+
+    const fileUpload = new FileUploadBuilder()
+        .setCustomId("upload:files")
+        .setMinValues(0)
+        .setMaxValues(10)
+        .setRequired(false);
+
+    const urlInput = new TextInputBuilder()
+        .setCustomId("upload:url")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setMaxLength(2048)
+        .setPlaceholder("https://example.com/image.png");
+
+    const licenseGroup = new CheckboxGroupBuilder()
+        .setCustomId("upload:license")
+        .setMinValues(0)
+        .setMaxValues(1)
+        .setRequired(false)
+        .setOptions(LICENSES);
+
+    const descriptionInput = new TextInputBuilder()
+        .setCustomId("upload:description")
+        .setStyle(TextInputStyle.Paragraph)
+        .setRequired(false)
+        .setMaxLength(4000)
+        .setPlaceholder("What is this file?");
+
+    return new ModalBuilder()
+        .setCustomId(UPLOAD_MODAL_ID)
+        .setTitle("Upload files")
+        .addLabelComponents(
+            new LabelBuilder()
+                .setLabel("Which wiki do you want to upload to?")
+                .setDescription(WIKI_OPTION_DESCRIPTION)
+                .setStringSelectMenuComponent(wikiSelect),
+            new LabelBuilder()
+                .setLabel("File name")
+                .setDescription("Optional custom filename for the upload. Auto-generated if omitted.")
+                .setTextInputComponent(filenameInput),
+            new LabelBuilder()
+                .setLabel("Upload your file here")
+                .setDescription("Up to 10 files. Images, audio, video, and documents are supported.")
+                .setFileUploadComponent(fileUpload),
+            new LabelBuilder()
+                .setLabel("...or upload an image URL")
+                .setDescription("Use a direct link instead of uploading a file above.")
+                .setTextInputComponent(urlInput),
+            new LabelBuilder()
+                .setLabel("Set a license")
+                .setDescription(LICENSE_DESCRIPTION)
+                .setCheckboxGroupComponent(licenseGroup),
+            new LabelBuilder()
+                .setLabel("Add a brief description")
+                .setDescription(SUMMARY_DESCRIPTION)
+                .setTextInputComponent(descriptionInput)
+        );
+}
+
+// MODAL SUBMISSIONS
+
+async function handleUploadModal(interaction) {
+    if (interaction.guildId !== UPLOAD?.guildId) {
+        return interaction.reply({
+            content: "This form is not available in this server.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
+
+    try {
+        const wikiKey = interaction.fields.getStringSelectValues("upload:wiki")[0];
+        const wikiConfig = WIKIS[wikiKey];
+        if (!wikiConfig) throw new UploadError("Please choose a valid wiki.");
+
+        const uploadedFiles = interaction.fields.getUploadedFiles("upload:files") || new Map();
+        const imageUrl = (interaction.fields.getTextInputValue("upload:url") || "").trim();
+        const customFilename = (interaction.fields.getTextInputValue("upload:filename") || "").trim() || null;
+
+        if (uploadedFiles.size === 0 && !imageUrl) {
+            throw new UploadError("Upload a file or provide an image URL.");
+        }
+        if (uploadedFiles.size > 0 && imageUrl) {
+            throw new UploadError("Upload a file or provide an image URL, not both.");
+        }
+
+        const licenseValues = interaction.fields.getCheckboxGroup("upload:license") || [];
+        const license = licenseValues.find(value => LICENSE_VALUES.has(value)) || "Unknown";
+
+        const description = (interaction.fields.getTextInputValue("upload:description") || "").trim();
+
+        let files = [];
+        if (uploadedFiles.size > 0) {
+            for (const attachment of uploadedFiles.values()) {
+                files.push(await downloadAttachment(attachment, customFilename));
+            }
+        } else {
+            files.push(await downloadUrl(imageUrl, customFilename));
+        }
+
+        const totalBytes = files.reduce((sum, file) => sum + file.buffer.length, 0);
+        if (totalBytes > MAX_TOTAL_BYTES) {
+            throw new UploadError(`Those files total ${formatBytes(totalBytes)}. The upload limit is ${formatBytes(MAX_TOTAL_BYTES)}.`);
+        }
+
+        files = dedupeFilenames(files);
+        const targetWikiKeys = getTargetWikiKeys(wikiKey);
+        const missingCredentials = targetWikiKeys.filter(key => {
+            const credentials = getCredentials(key);
+            return !credentials.username || !credentials.password;
+        });
+
+        if (missingCredentials.length > 0) {
+            throw new UploadError(
+                `Upload credentials are missing for ${missingCredentials.map(key => WIKIS[key]?.name || key).join(", ")}. ` +
+                "Set WIKI_BOT_USERNAME and WIKI_BOT_PASSWORD (or per-wiki overrides) in the bot environment."
+            );
+        }
+
+        // Check if file already exists on target wiki(s)
+        const existingFileInfo = {};
+        for (const wikiKey of targetWikiKeys) {
+            const filename = customFilename || files[0].filename;
+            existingFileInfo[wikiKey] = await fileExistsOnWiki(wikiKey, filename);
+        }
+        const fileExists = targetWikiKeys.some(key => existingFileInfo[key]);
+
+        const pending = {
+            id: crypto.randomUUID(),
+            userId: interaction.user.id,
+            guildId: interaction.guildId,
+            wikiKey,
+            targetWikiKeys,
+            license,
+            description,
+            modifications: [],
+            files,
+            editComment: `Requested by <@${interaction.user.username}> (${interaction.user.id})`,
+            wikitext: buildFileWikitext(interaction.user, description, license),
+            createdAt: Date.now(),
+            processing: false,
+            timer: null,
+            fileExists,
+            existingFileInfo
+        };
+
+        storePending(pending);
+
+        await interaction.editReply(buildApprovalPayload(pending, { fileExists, existingFileInfo }));
+    } catch (err) {
+        console.error("Error preparing /upload:", err);
+        const message = err instanceof UploadError
+            ? err.message
+            : "An error occurred while preparing the upload.";
+        await interaction.editReply({
+            content: message,
+            components: [],
+            allowedMentions: { parse: [], repliedUser: false }
+        }).catch(() => {});
+    }
+}
+
+async function fileExistsOnWiki(wikiKey, filename) {
+    const wikiConfig = WIKIS[wikiKey];
+    if (!wikiConfig) return false;
+
+    const jar = new CookieJar();
+
+    try {
+        const data = await apiGet(wikiConfig.apiEndpoint, {
+            action: "query",
+            meta: "fileinfo",
+            filenames: filename
+        }, jar);
+
+        if (data.query?.fileinfo) {
+            return true;
+        }
+        return false;
+    } catch (err) {
+        return false;
+    }
+}
+
+async function handleModificationsModal(interaction) {
+    const pendingId = interaction.customId.slice(MODIFICATIONS_MODAL_PREFIX.length);
+    const pending = pendingUploads.get(pendingId);
+
+    if (!pending) {
+        return interaction.reply({
+            content: "This upload request has expired. Run /upload again.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    if (!canManagePending(interaction, pending)) {
+        return interaction.reply({
+            content: "Only the user who requested this upload can change its options.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    const values = interaction.fields.getCheckboxGroup("upload:mods") || [];
+    pending.modifications = values.filter(value => MODIFICATION_VALUES.has(value));
+
+    try {
+        await interaction.update(buildApprovalPayload(pending, { fileExists: pending.fileExists, existingFileInfo: pending.existingFileInfo }));
+    } catch (err) {
+        console.error("Failed to refresh upload preview after modifications:", err);
+        await interaction.reply({
+            content: "Saved your image modifications, but could not refresh the preview. You can still approve the upload.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+}
+
+// -------------------- APPROVAL BUTTONS --------------------
+
+async function handleUploadButton(interaction) {
+    if (interaction.guildId !== UPLOAD?.guildId) {
+        return interaction.reply({
+            content: "This upload is not available in this server.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    const [, action, pendingId] = interaction.customId.split(":");
+    const pending = pendingUploads.get(pendingId);
+
+    if (!pending) {
+        return interaction.reply({
+            content: "This upload request has expired. Run /upload again.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    if (!canManagePending(interaction, pending)) {
+        return interaction.reply({
+            content: "Only the user who requested this upload can approve or cancel it.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    if (action === "mods") {
+        try {
+            await interaction.showModal(buildModificationsModal(pending));
+        } catch (err) {
+            console.error("Failed to open modifications modal:", err);
+            await interaction.reply({
+                content: "Could not open the image modifications form. Please try again.",
+                flags: MessageFlags.Ephemeral
+            }).catch(() => {});
+        }
+        return;
+    }
+
+    if (action === "deny") {
+        clearPending(pendingId);
+        return interaction.update({
+            content: "Upload cancelled.",
+            components: [],
+            allowedMentions: { parse: [], repliedUser: false }
+        }).catch(() => {});
+    }
+
+    if (action === "approve") {
+        if (pending.processing) {
+            return interaction.reply({
+                content: "This upload is already being processed.",
+                flags: MessageFlags.Ephemeral
+            }).catch(() => {});
+        }
+
+        pending.processing = true;
+        clearPending(pendingId);
+
+        await interaction.deferUpdate().catch(() => {});
+        await interaction.editReply({
+            content: `Uploading ${pending.files.length} file${pending.files.length === 1 ? "" : "s"} to ${pending.targetWikiKeys.length} wiki${pending.targetWikiKeys.length === 1 ? "" : "s"}...`,
+            components: [],
+            allowedMentions: { parse: [], repliedUser: false }
+        }).catch(() => {});
+
+        try {
+            const results = await processAndUpload(pending);
+            await sendUploadResults(interaction, pending, results);
+        } catch (err) {
+            console.error("Unexpected error while uploading:", err);
+            await interaction.editReply({
+                content: "An unexpected error occurred while uploading. Check the bot logs for details.",
+                components: [],
+                allowedMentions: { parse: [], repliedUser: false }
+            }).catch(() => {});
+        }
+        return;
+    }
+
+    return interaction.reply({
+        content: "Unknown upload action.",
+        flags: MessageFlags.Ephemeral
+    }).catch(() => {});
+}
+
+function buildModificationsModal(pending) {
+    const checkboxGroup = new CheckboxGroupBuilder()
+        .setCustomId("upload:mods")
+        .setMinValues(0)
+        .setMaxValues(MODIFICATIONS.length)
+        .setRequired(false)
+        .setOptions(MODIFICATIONS.map(option => ({
+            ...option,
+            default: pending.modifications.includes(option.value)
+        })));
+
+    return new ModalBuilder()
+        .setCustomId(`${MODIFICATIONS_MODAL_PREFIX}${pending.id}`)
+        .setTitle("Image modifications")
+        .addLabelComponents(
+            new LabelBuilder()
+                .setLabel("Other modifications")
+                .setDescription("Optional image changes applied before upload.")
+                .setCheckboxGroupComponent(checkboxGroup)
+        );
+}
+
+function buildApprovalPayload(pending, extra = {}) {
+    const { fileExists = false, existingFileInfo = {} } = extra;
+    const targetNames = pending.targetWikiKeys
+        .map(key => WIKIS[key]?.name || key)
+        .join(", ");
+    const sourceWiki = WIKIS[pending.wikiKey]?.name || pending.wikiKey;
+
+    const fileLines = pending.files.map((file, index) => {
+        const kind = isImageFile(file) ? "" : " (non-image)";
+        return `${index + 1}. \`${file.filename}\` — ${formatBytes(file.buffer.length)}${kind}`;
+    });
+
+    const modifications = pending.modifications.length > 0
+        ? pending.modifications.map(value => MODIFICATION_LABELS.get(value) || value).join(", ")
+        : "None";
+
+    const description = pending.description
+        ? truncateText(pending.description, 1000)
+        : "_None_";
+
+    const lines = [
+        "## Upload preview",
+        `**Wiki:** ${sourceWiki}${pending.targetWikiKeys.length > 1 ? ` — relayed to ${pending.targetWikiKeys.length} wikis` : ""}`,
+        `**Targets:** ${targetNames}`,
+        "",
+        "**Files:**",
+        ...fileLines,
+        "",
+        `**License:** ${pending.license}`,
+        `**Other modifications:** ${modifications}`,
+        "",
+        "**Summary:**",
+        description,
+        "",
+        fileExists ? "-# ⚠️ File already exists on ${targetNames}. Override description?" : "",
+        fileExists ? "-# **Keep existing categories** - preserves any [[Category:...]] templates from the current file page" : "",
+        fileExists ? "-# **Override description** - replaces the description while keeping existing categories" : "",
+        "-# Use **Image modifications** to change optional edits, then press **Approve upload**."
+    ];
+
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`upload:mods:${pending.id}`)
+            .setLabel("Image modifications")
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId(`upload:approve:${pending.id}`)
+            .setLabel("Approve upload")
+            .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+            .setCustomId(`upload:deny:${pending.id}`)
+            .setLabel("Cancel")
+            .setStyle(ButtonStyle.Danger)
+    );
+
+    return {
+        content: truncateText(lines.join("\n"), 1900),
+        components: [row],
+        allowedMentions: { parse: [], repliedUser: false }
+    };
+}
+
+// WIKITEXT
+
+function buildFileWikitext(user, description, license) {
+    const requestedBy = `<@${user.username}> (${user.id})`;
+    const notice = `This file was uploaded by <code>${requestedBy}</code> from the [https://dsc.gg/doorswiki Official DOORS Wiki Discord server]. If this file violates our [https://doorsgame.wiki/m/DAn Rules], please join the server and report it to us, or mark for deletion via {{T|Delete}}`;
+    const summaryLines = ["== Summary ==", notice];
+
+    if (description) {
+        summaryLines.push("", description);
+    }
+
+    return `${summaryLines.join("\n")}\n\n== Licensing ==\n{{License|${license}}}`;
+}
+
+// FILE PREPARATION
+
+async function downloadAttachment(attachment, customFilename) {
+    if (!attachment?.url) {
+        throw new UploadError("Discord did not provide a download URL for one of the uploaded files.");
+    }
+
+    const declaredSize = Number(attachment.size);
+    if (Number.isFinite(declaredSize) && declaredSize > MAX_TOTAL_BYTES) {
+        throw new UploadError(`\`${attachment.name || "file"}\` is ${formatBytes(declaredSize)}. The per-file limit is ${formatBytes(MAX_FILE_BYTES)}.`);
+    }
+
+    const buffer = await downloadToBuffer(attachment.url, MAX_FILE_BYTES, attachment.name || "file");
+    const mime = normalizeMime(attachment.contentType) || inferMimeFromFilename(attachment.name);
+    const effectiveFilename = customFilename || (attachment.name || filenameFromUrl(attachment.url));
+
+    return {
+        filename: sanitizeFilename(effectiveFilename, mime),
+        mime,
+        buffer,
+        source: "discord"
+    };
+}
+
+async function downloadUrl(rawUrl, customFilename) {
+    let url;
+    try {
+        url = new URL(rawUrl);
+    } catch (err) {
+        throw new UploadError("That image URL is not valid.");
+    }
+
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new UploadError("The image URL must start with http:// or https://.");
+    }
+
+    const res = await fetch(url.toString(), {
+        headers: { "User-Agent": getBotUserAgent() }
+    });
+
+    if (!res.ok) {
+        throw new UploadError(`Could not download that URL (HTTP ${res.status}).`);
+    }
+
+    const length = Number(res.headers.get("content-length"));
+    if (Number.isFinite(length) && length > MAX_FILE_BYTES) {
+        throw new UploadError(`That file is ${formatBytes(length)}. The per-file limit is ${formatBytes(MAX_FILE_BYTES)}.`);
+    }
+
+    const mime = normalizeMime(res.headers.get("content-type")) || inferMimeFromFilename(url.pathname);
+    const effectiveFilename = customFilename || filenameFromUrl(url.toString(), res.headers.get("content-disposition"));
+
+    const buffer = await readResponseBuffer(res, MAX_FILE_BYTES, url.pathname);
+
+    return {
+        filename: sanitizeFilename(effectiveFilename, mime),
+        mime,
+        buffer,
+        sourceUrl: url.toString()
+    };
+}
+
+async function downloadToBuffer(url, maxBytes, label) {
+    const res = await fetch(url, {
+        headers: { "User-Agent": getBotUserAgent() },
+        signal: transferSignal()
+    });
+
+    if (!res.ok) {
+        throw new UploadError(`Could not download \`${label}\` (HTTP ${res.status}).`);
+    }
+
+    const length = Number(res.headers.get("content-length"));
+    if (Number.isFinite(length) && length > maxBytes) {
+        throw new UploadError(`\`${label}\` is ${formatBytes(length)}. The per-file limit is ${formatBytes(maxBytes)}.`);
+    }
+
+    return readResponseBuffer(res, maxBytes, label);
+}
+
+async function readResponseBuffer(res, maxBytes, label) {
+    const chunks = [];
+    let total = 0;
+
+    for await (const chunk of res.body) {
+        total += chunk.length;
+        if (total > maxBytes) {
+            throw new UploadError(`\`${label}\` is larger than the ${formatBytes(maxBytes)} per-file limit.`);
+        }
+        chunks.push(Buffer.from(chunk));
+    }
+
+    if (total === 0) {
+        throw new UploadError(`\`${label}\` was empty.`);
+    }
+
+    return Buffer.concat(chunks);
+}
+
+function sanitizeFilename(name, mime) {
+    let filename = String(name || "").split(/[\\/]/).pop() || "";
+    filename = filename
+        .replace(/[#<>[\\]|{}:]/g, "_")
+        .replace(/[\u0000-\u001f\u007f]/g, "")
+        .trim()
+        .replace(/[. ]+$/g, "");
+
+    if (!filename) filename = "upload";
+
+    let extension = path.extname(filename).toLowerCase();
+    if (!extension) {
+        const guessedExtension = MIME_EXTENSIONS[normalizeMime(mime)];
+        if (guessedExtension) {
+            filename += guessedExtension;
+            extension = guessedExtension;
+        }
+    }
+
+    const maxLength = 240;
+    if (filename.length > maxLength) {
+        const suffix = path.extname(filename);
+        filename = filename.slice(0, maxLength - suffix.length) + suffix;
+    }
+
+    return filename;
+}
+
+function filenameFromUrl(rawUrl, contentDisposition) {
+    const dispositionMatch = String(contentDisposition).match(/filename\s*=\s*(?:UTF-8''|"?([^";]+)"?)/i);
+    if (dispositionMatch) {
+        try {
+            const fromHeader = decodeURIComponent(dispositionMatch[1].replace(/"/g, "").trim());
+            if (fromHeader) return fromHeader;
+        } catch (err) {
+            // Fall through to the URL path.
+        }
+    }
+
+    try {
+        const url = new URL(rawUrl);
+        const segment = url.pathname.split("/").filter(Boolean).pop() || "";
+        return decodeURIComponent(segment) || "upload";
+    } catch (err) {
+        return "upload";
+    }
+}
+
+function normalizeMime(mime) {
+    return String(mime || "").split(";")[0].trim().toLowerCase();
+}
+
+function inferMimeFromFilename(filename) {
+    const extension = path.extname(String(filename || "")).toLowerCase();
+    return EXTENSION_MIMES[extension] || "application/octet-stream";
+}
+
+function isImageFile(file) {
+    return normalizeMime(file.mime).startsWith("image/")
+        || IMAGE_EXTENSIONS.has(path.extname(file.filename).toLowerCase());
+}
+
+function getTargetWikiKeys(wikiKey) {
+    if (wikiKey === "en" && WIKIS.en) {
+        return Object.keys(WIKIS);
+    }
+    return [wikiKey];
+}
+
+// MEDIAWIKI CLIENT
+
+const IMAGE_EXTENSIONS = new Set([
+    ".avif", ".bmp", ".gif", ".heic", ".ico", ".jpeg", ".jpg",
+    ".png", ".svg", ".tif", ".tiff", ".webp"
+]);
+
+const MIME_EXTENSIONS = {
+    "image/avif": ".avif", "image/bmp": ".bmp", "image/gif": ".gif",
+    "image/heic": ".heic", "image/jpeg": ".jpg", "image/png": ".png",
+    "image/svg+xml": ".svg", "image/tiff": ".tiff", "image/webp": ".webp",
+    "audio/flac": ".flac", "audio/mpeg": ".mp3", "audio/mp3": ".mp3",
+    "audio/ogg": ".ogg", "audio/wav": ".wav", "audio/webm": ".weba",
+    "video/mp4": ".mp4", "video/ogg": ".ogv", "video/webm": ".webm",
+    "application/pdf": ".pdf"
+};
+
+const EXTENSION_MIMES = {
+    ".avif": "image/avif", ".bmp": "image/bmp", ".gif": "image/gif",
+    ".heic": "image/heic", ".ico": "image/x-icon", ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml",
+    ".tif": "image/tiff", ".tiff": "image/tiff", ".webp": "image/webp",
+    ".flac": "audio/flac", ".mp3": "audio/mpeg", ".ogg": "audio/ogg",
+    ".wav": "audio/wav", ".weba": "audio/webm", ".mp4": "video/mp4",
+    ".ogv": "video/ogg", ".webm": "video/webm", ".pdf": "application/pdf"
+};
+
+class CookieJar {
+    constructor() { this.cookies = new Map(); }
+    update(response) {
+        let setCookies = [];
+        if (typeof response.headers.getSetCookie === "function") {
+            setCookies = response.headers.getSetCookie();
+        } else if (typeof response.headers.raw === "function") {
+            setCookies = response.headers.raw()["set-cookie"] || [];
+        } else {
+            const value = response.headers.get("set-cookie");
+            if (value) setCookies = [value];
+        }
+        for (const cookie of setCookies) {
+            const pair = cookie.split(";")[0];
+            const separator = pair.indexOf("=");
+            if (separator === -1) continue;
+            const name = pair.slice(0, separator).trim();
+            const value = pair.slice(separator + 1).trim();
+            if (!name) continue;
+            if (/max-age=0/i.test(cookie) || /expires=thu, 01 jan 1970/i.test(cookie)) {
+                this.cookies.delete(name);
+            } else {
+                this.cookies.set(name, value);
+            }
+        }
+    }
+    get header() {
+        return [...this.cookies.entries()].map(([n, v]) => `${n}=${v}`).join("; ");
+    }
+}
+
+function getCredentials(wikiKey) {
+    const suffix = String(wikiKey || "").toUpperCase().replace(/[^A-Z0-9]/g, "_");
+    return {
+        username: process.env[`WIKI_BOT_USERNAME_${suffix}`] || process.env.WIKI_BOT_USERNAME || "",
+        password: process.env[`WIKI_BOT_PASSWORD_${suffix}`] || process.env.WIKI_BOT_PASSWORD || ""
+    };
+}
+
+function hasAnyUploadCredentials() {
+    return Object.keys(WIKIS).some(wikiKey => {
+        const credentials = getCredentials(wikiKey);
+        return Boolean(credentials.username && credentials.password);
+    });
+}
+
+function apiHeaders(jar) {
+    const headers = { "User-Agent": getBotUserAgent() };
+    if (jar?.header) headers.Cookie = jar.header;
+    return headers;
+}
+
+async function apiGet(endpoint, params, jar) {
+    const query = new URLSearchParams({ ...params, format: "json" });
+    const res = await fetch(`${endpoint}?${query.toString()}`, { headers: apiHeaders(jar) });
+    jar.update(res);
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+    await assertJsonResponse(res);
+    return res.json();
+}
+
+async function apiPostForm(endpoint, params, jar) {
+    const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+            ...apiHeaders(jar),
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+        },
+        body: new URLSearchParams({ ...params, format: "json" }).toString()
+    });
+    jar.update(res);
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+    await assertJsonResponse(res);
+    return res.json();
+}
+
+async function loginToWiki(wikiKey, wikiConfig) {
+    const credentials = getCredentials(wikiKey);
+    if (!credentials.username || !credentials.password) {
+        throw new UploadError(`Upload credentials are missing for ${wikiConfig.name}.`);
+    }
+    const jar = new CookieJar();
+    const tokenData = await apiGet(wikiConfig.apiEndpoint, { action: "query", meta: "tokens", type: "login" }, jar);
+    const loginToken = tokenData.query?.tokens?.logintoken;
+    if (!loginToken) throw new UploadError(`Could not start a login session on ${wikiConfig.name}.`);
+    const loginData = await apiPostForm(wikiConfig.apiEndpoint, { action: "login", lgname: credentials.username, lgpassword: credentials.password, lgtoken: loginToken }, jar);
+    if (loginData.login?.result !== "Success") {
+        throw new UploadError(`Login failed on ${wikiConfig.name}: ${loginData.login?.reason || loginData.login?.result || "unknown error"}`);
+    }
+    const csrfData = await apiGet(wikiConfig.apiEndpoint, { action: "query", meta: "tokens", type: "csrf" }, jar);
+    const csrfToken = csrfData.query?.tokens?.csrftoken;
+    if (!csrfToken || csrfToken === "+\\") throw new UploadError(`Could not get an upload token on ${wikiConfig.name}.`);
+    return { jar, csrfToken, createdAt: Date.now() };
+}
+
+const SESSION_TTL_MS = UPLOAD?.sessionTtlMs ?? 10 * 60 * 1000;
+
+async function getWikiSession(wikiKey, wikiConfig, force = false) {
+    const cached = sessionCache.get(wikiKey);
+    if (!force && cached && Date.now() - cached.createdAt < SESSION_TTL_MS) {
+        return cached;
+    }
+    const session = await loginToWiki(wikiKey, wikiConfig);
+    sessionCache.set(wikiKey, session);
+    return session;
+}
+
+async function performUpload(session, wikiConfig, file, pending) {
+    const { FormData: FetchFormData, Blob: FetchBlob } = await getFormDataClasses();
+    const form = new FetchFormData();
+    form.append("action", "upload");
+    form.append("format", "json");
+    form.append("filename", file.filename);
+    form.append("comment", pending.editComment);
+    form.append("text", pending.wikitext);
+    form.append("token", session.csrfToken);
+    form.append("ignorewarnings", "1");
+    form.append("watchlist", "nochange");
+    form.append("file", new FetchBlob([file.buffer], { type: file.mime || "application/octet-stream" }), file.filename);
+
+    const res = await fetch(wikiConfig.apiEndpoint, {
+        method: "POST",
+        headers: apiHeaders(session.jar),
+        body: form,
+        signal: transferSignal()
+    });
+
+    session.jar.update(res);
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+    await assertJsonResponse(res);
+
+    const data = await res.json();
+    if (data.error) {
+        const error = new Error(data.error.info || data.error.code || "Upload failed");
+        error.code = data.error.code;
+        throw error;
+    }
+    if (data.upload?.result !== "Success") {
+        const warnings = data.upload?.warnings ? Object.keys(data.upload.warnings).join(", ") : "";
+        throw new Error(`Upload failed${warnings ? `: ${warnings}` : ""}`);
+    }
+    const filename = data.upload.filename || file.filename;
+    return {
+        filename,
+        pageUrl: getFilePageUrl(wikiConfig, filename)
+    };
+}
+
+async function uploadFileToWiki(wikiKey, wikiConfig, file, pending) {
+    let session = await getWikiSession(wikiKey, wikiConfig);
+    try {
+        return await performUpload(session, wikiConfig, file, pending);
+    } catch (err) {
+        if (err.code !== "badtoken" && !/badtoken|notoken/i.test(String(err.message))) {
+            throw err;
+        }
+        sessionCache.delete(wikiKey);
+        session = await getWikiSession(wikiKey, wikiConfig, true);
+        return performUpload(session, wikiConfig, file, pending);
+    }
+}
+
+function getFilePageUrl(wikiConfig, filename) {
+    const title = `File:${filename}`;
+    const encoded = title.split(":").map(part => encodeURIComponent(part.replace(/ /g, "_"))).join(":");
+    return `${wikiConfig.articlePath}${encoded}`;
+}
+
+// IMAGE MODIFICATIONS (sharp)
+
+async function applyModifications(file, modifications) {
+    if (!modifications.length || !isImageFile(file)) return file;
+    if (!sharp) throw new UploadError("Image modifications are unavailable because the sharp package is not installed.");
+    let working = file.buffer;
+    let pipeline = sharp(working, { animated: false });
+
+    if (modifications.includes("crop")) {
+        working = await pipeline.trim().toBuffer();
+        pipeline = sharp(working, { animated: false });
+    }
+
+    if (modifications.includes("square")) {
+        const metadata = await pipeline.metadata();
+        const size = Math.max(metadata.width || 0, metadata.height || 0);
+        if (size > 0) {
+            working = await pipeline.resize(size, size, { fit: "contain", background: { r: 255, g: 255, b: 255, alpha: 0 } }).toBuffer();
+            pipeline = sharp(working, { animated: false });
+        }
+    }
+
+    if (modifications.includes("monochrome")) {
+        pipeline = pipeline.grayscale().threshold(128);
+    }
+    if (modifications.includes("flip-horizontal")) pipeline = pipeline.flop();
+    if (modifications.includes("flip-vertical")) pipeline = pipeline.flip();
+
+    const rotation = modifications
+        .filter(v => v.startsWith("rotate-"))
+        .reduce((sum, v) => sum + Number(v.replace("rotate-", "")), 0);
+    if (rotation) pipeline = pipeline.rotate(rotation % 360);
+
+    working = await pipeline.toBuffer();
+
+    let filename = file.filename;
+    let mime = file.mime;
+    if (isImageFile(file) && path.extname(file.filename).toLowerCase() === ".svg") {
+        filename = filename.replace(/\.svg$/i, ".png");
+        mime = "image/png";
+    }
+
+    return { ...file, filename, mime, buffer: working };
+}
+
+function dedupeFilenames(files) {
+    const used = new Set();
+    return files.map(file => {
+        const extension = path.extname(file.filename);
+        const base = extension ? file.filename.slice(0, -extension.length) : file.filename;
+        let candidate = file.filename;
+        let counter = 2;
+        while (used.has(candidate.toLowerCase())) {
+            candidate = `${base} (${counter})${extension}`;
+            counter++;
+        }
+        used.add(candidate.toLowerCase());
+        return { ...file, filename: candidate };
+    });
+}
+
+// UPLOAD RUNNER
+
+async function processAndUpload(pending) {
+    const prepared = [];
+    for (const file of pending.files) {
+        try {
+            prepared.push({ file, output: await applyModifications(file, pending.modifications), error: null });
+        } catch (err) {
+            prepared.push({ file, output: null, error: err });
+        }
+    }
+    const results = [];
+    for (const wikiKey of pending.targetWikiKeys) {
+        const wikiConfig = WIKIS[wikiKey];
+        if (!wikiConfig) continue;
+        for (const item of prepared) {
+            if (item.error) {
+                results.push({ wikiKey, wikiConfig, file: item.file, ok: false, error: item.error.message || "Image modification failed" });
+                continue;
+            }
+            try {
+                const uploaded = await uploadFileToWiki(wikiKey, wikiConfig, item.output, pending);
+                results.push({ wikiKey, wikiConfig, file: item.file, ok: true, ...uploaded });
+            } catch (err) {
+                console.error(`Upload failed on ${wikiConfig.name}:`, err);
+                results.push({ wikiKey, wikiConfig, file: item.file, ok: false, error: err.message || "Upload failed" });
+            }
+            await delay(300);
+        }
+    }
+    return results;
+}
+
+async function sendUploadResults(interaction, pending, results) {
+    const lines = ["## Upload results"];
+    if (pending.modifications.length > 0) {
+        lines.push(`-# Applied: ${pending.modifications.map(v => MODIFICATION_LABELS.get(v) || v).join(", ")}`);
+    }
+    for (const wikiKey of pending.targetWikiKeys) {
+        const wikiConfig = WIKIS[wikiKey];
+        if (!wikiConfig) continue;
+        const wikiResults = results.filter(result => result.wikiKey === wikiKey);
+        const successCount = wikiResults.filter(result => result.ok).length;
+        lines.push("", `**${wikiConfig.name}** — ${successCount}/${wikiResults.length} uploaded`);
+        for (const result of wikiResults) {
+            if (result.ok) {
+                lines.push(`- ✅ [${result.filename}](${result.pageUrl})`);
+            } else {
+                lines.push(`- ❌ \`${result.file.filename}\` — ${result.error}`);
+            }
+        }
+    }
+    const chunks = chunkLines(lines, 1900);
+    await interaction.editReply({
+        content: chunks[0],
+        components: [],
+        allowedMentions: { parse: [], repliedUser: false }
+    }).catch(() => {});
+    for (const chunk of chunks.slice(1)) {
+        await interaction.followUp({
+            content: chunk,
+            flags: MessageFlags.Ephemeral,
+            allowedMentions: { parse: [], repliedUser: false }
+        }).catch(() => {});
+    }
+}
+
+// PENDING REQUESTS
+
+function storePending(pending) {
+    pendingUploads.set(pending.id, pending);
+    pending.timer = setTimeout(() => {
+        pendingUploads.delete(pending.id);
+    }, APPROVAL_TTL_MS);
+    if (pending.timer.unref) pending.timer.unref();
+}
+
+function clearPending(pendingId) {
+    const pending = pendingUploads.get(pendingId);
+    if (pending?.timer) clearTimeout(pending.timer);
+    pendingUploads.delete(pendingId);
+}
+
+function canManagePending(interaction, pending) {
+    return interaction.user.id === pending.userId;
+}
+
+// HELPERS
+
+const APPROVAL_TTL_MS = UPLOAD?.pendingTtlMs ?? 15 * 60 * 1000;
+const MAX_FILE_BYTES = UPLOAD?.maxFileBytes ?? 100 * 1024 * 1024;
+const MAX_TOTAL_BYTES = UPLOAD?.maxTotalBytes ?? 200 * 1024 * 1024;
+
+function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "unknown size";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function truncateText(text, maxLength) {
+    const value = String(text || "");
+    if (value.length <= maxLength) return value;
+    return `${value.slice(0, Math.max(0, maxLength - 1))}…`;
+}
+
+function chunkLines(lines, maxLength) {
+    const chunks = [];
+    let current = "";
+    for (const line of lines) {
+        const next = current ? `${current}\n${line}` : line;
+        if (next.length > maxLength && current) {
+            chunks.push(current);
+            current = line;
+        } else {
+            current = next;
+        }
+    }
+    if (current) chunks.push(current);
+    return chunks.length > 0 ? chunks : [""];
+}
+
+function delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function getFormDataClasses() {
+    const nodeFetch = await import("node-fetch");
+    return {
+        FormData: nodeFetch.FormData,
+        Blob: nodeFetch.Blob
+    };
+}
+
+function transferSignal() {
+    return AbortSignal.timeout ? AbortSignal.timeout(5 * 60 * 1000) : undefined;
+}
+
+module.exports = {
+    uploadCommand,
+    registerUploadCommand,
+    handleUploadInteraction
+};

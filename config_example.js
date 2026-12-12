@@ -25,6 +25,21 @@ const COMMANDS = {
     user: true,
     random: true,
     tracker: true,
+    upload: true,
+};
+
+// The /upload command is registered only in this Discord server.
+const UPLOAD = {
+    guildId: "your_guild_id_here",
+    // How long an upload preview waits for approval before its buffered files
+    // are discarded.
+    pendingTtlMs: 15 * 60 * 1000,
+    // MediaWiki's default upload limit is 100 MB; keep the same ceiling here.
+    maxFileBytes: 100 * 1024 * 1024,
+    maxTotalBytes: 200 * 1024 * 1024,
+    // Reuse a wiki login for a short while instead of logging in for every
+    // file in a multi-file upload.
+    sessionTtlMs: 10 * 60 * 1000,
 };
 
 // Set COMMANDS.tracker to false to disable all tracker checks and role pings.
@@ -100,6 +115,7 @@ module.exports = {
     WIKIS,
     WIKI_MAP: typeof WIKI_MAP !== "undefined" ? WIKI_MAP : undefined,
     COMMANDS,
+    UPLOAD,
     TRACKER,
     EVENT_TRACKER,
     INLINE_TEXT,

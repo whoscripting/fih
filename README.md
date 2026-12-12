@@ -69,7 +69,8 @@ Most bot behavior is configured in [`config.js`](config.js). Restart the bot aft
 | `BOT_NAME` | Optional display name. If empty or omitted, the bot’s Discord name is used. |
 | `WIKIS` | Defines the supported wikis. Each entry contains the wiki name, MediaWiki API endpoint, article URL, message prefix, optional emoji, and optionally `default: true`. |
 | `WIKI_MAP` | Optional map of Discord channel or category IDs to wiki keys. Without a channel/category match, the wiki marked `default: true` is used. If none is marked, the first wiki is used. |
-| `COMMANDS` | Enables or disables slash commands. Set a command to `false` to prevent registration. Available commands are `speedrun`, `contribs`, `wiki`, `parse`, `user`, `random`, and `tracker`. |
+| `COMMANDS` | Enables or disables slash commands. Set a command to `false` to prevent registration. Available commands are `speedrun`, `contribs`, `wiki`, `parse`, `user`, `random`, `tracker`, and `upload`. `/upload` is registered only in the guild configured by `UPLOAD.guildId`. |
+| `UPLOAD` | Configures `/upload` (`guildId`, approval expiry, per-file and total size limits, and MediaWiki session reuse). The command is only registered in `guildId`. |
 | `INLINE_TEXT` | Enables parsing inline wiki syntax such as `[[Page]]` and `{{Template}}`. Set it to `false` to disable those message triggers while keeping slash commands available. |
 | `EMOJIS` | Optional feature emojis: `speedrun` is used on speedrun buttons and `contribs` is used in contribution score leaderboards. Leave either value empty or unset to omit that emoji. |
 | `WEB_SERVER` | Starts the small status web server when `true`. Set it to `false` to disable the server; `PORT` is then not required. |
@@ -178,6 +179,21 @@ Notes:
 - The bot needs **Manage Webhooks** permission in `TALK_CHANNEL_ID` the first time it runs, so it can create the webhook. Its ID is saved in `talk-watch-state.json` and reused afterwards.
 - If `TALK_CHANNEL_ID` is a **forum channel**, notifications go into a dedicated `Talk page watcher` post (created or reused, and reopened if locked/archived) instead of the forum itself.
 - On a fresh deployment/restart there is no state file, so only topics from the previous 15 minutes are announced instead of every topic still in recent changes. After that first check, later checks only announce topics seen after the previous check (with a one-minute overlap to avoid missing late-arriving changes).
+
+## File uploads
+
+`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). It opens a modal for the target wiki, files, optional direct URL, license, and summary. Because Discord allows at most five modal components, the optional image modifications are collected from a second checkbox-group modal opened from the approval preview.
+
+After the modal is submitted, the bot downloads the files into memory and shows an ephemeral preview. The requesting user must approve the preview before anything is uploaded.
+
+Uploads use a MediaWiki bot account from the environment. In GitHub Actions, add these repository secrets so they are exposed as environment variables:
+
+- `WIKI_BOT_USERNAME` and `WIKI_BOT_PASSWORD`
+- Optional per-wiki overrides: `WIKI_BOT_USERNAME_EN` / `WIKI_BOT_PASSWORD_EN`, `..._ZH`, `..._PT_BR`, `..._FR`, `..._PL`, `..._DE`, `..._RU`
+
+Both plain passwords and bot passwords (`User@BotName`) work through `action=login`. Selecting the English DOORS Wiki uploads the same file to every configured international wiki. The upload comment is `Requested by <@username> (<user ID>)`, and each file page gets a `== Summary ==` section with the Discord attribution notice plus the optional description, followed by `== Licensing ==` and `{{License|<option>}}`.
+
+Image modifications (crop, square, monochrome, flips, rotations) use [`sharp`](https://sharp.pixelplumbing.com/); non-image files such as `.ogg` and `.mp3` are uploaded unchanged. SVG files that are modified are uploaded as PNG so the transformed pixels have a matching extension.
 
 ## Web server and Instatus
 

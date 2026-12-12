@@ -13,6 +13,7 @@ const {
     pruneMap
 } = require("./bot/interactions.js");
 const { findSyntaxMatches } = require("./bot/messageParser.js");
+const { registerUploadCommand } = require("./bot/uploadfile.js");
 
 const {
     Client,
@@ -63,6 +64,7 @@ client.once("ready", async () => {
     try {
         console.log("Registering slash commands...");
         await client.application.commands.set(commands);
+        await registerUploadCommand(client);
         console.log("✅ Registered slash commands.");
     } catch (err) {
         console.error("Failed to register commands:", err);

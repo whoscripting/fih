@@ -25,6 +25,7 @@ const {
     NOT_FOUND_DELETE_MS
 } = require("../config.js");
 const { getBotName, getBotUserAgent } = require("./name.js");
+const { handleUploadInteraction } = require("./uploadfile.js");
 const { fetch, truncateToParagraphs: truncateContentToParagraphs, assertJsonResponse } = require("../functions/utils.js");
 
 const {
@@ -643,6 +644,8 @@ async function handleInteraction(interaction) {
     if (interaction.isCommand() && COMMANDS[interaction.commandName] === false) {
         return interaction.reply({ content: 'This command is currently disabled.', flags: MessageFlags.Ephemeral }).catch(() => {});
     }
+
+    if (await handleUploadInteraction(interaction)) return;
 
     if (interaction.isButton() && interaction.customId === 'contribs:help') {
         return interaction.reply({
