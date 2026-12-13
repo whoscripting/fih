@@ -190,7 +190,7 @@ Notes:
 
 ## File uploads
 
-`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). The command requires a `name` parameter; use `-` to let the bot auto-generate the file name. A leading `File:` prefix in the name is optional and will be removed. It then opens a modal for the target wiki, files, optional direct URL, license, and summary. Because Discord allows at most five modal components, the optional image modifications are collected from a second checkbox-group modal opened from the approval preview.
+`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). The command requires a `name` parameter; use `-` to let the bot auto-generate the file name. A leading `File:` prefix in the name is optional and will be removed. It then opens a modal for the target wiki, files, optional direct URL, license, and summary. Because Discord allows at most five modal components, the optional image modifications are collected from a second modal (a string select that allows multiple selections) opened from the approval preview.
 
 After the modal is submitted, the bot downloads the files into memory and shows an ephemeral preview. The requesting user must approve the preview before anything is uploaded. Once the upload finishes, a non-ephemeral message is sent in the current channel: `uploaded to the <wiki list>!` (e.g. `uploaded to the DOORS Wiki, Doors Wiki (International)`) followed by one container per uploaded file (built by the same code as `/parse file`), each with a button linking to that file page.
 
@@ -199,7 +199,7 @@ Uploads use a MediaWiki bot account from the environment. In GitHub Actions, add
 - `WIKI_BOT_USERNAME` and `WIKI_BOT_PASSWORD`
 - Optional per-wiki overrides: `WIKI_BOT_USERNAME_EN` / `WIKI_BOT_PASSWORD_EN`, `..._ZH`, `..._PT_BR`, `..._FR`, `..._PL`, `..._DE`, `..._RU`
 
-Both plain passwords and bot passwords (`User@BotName`) work through `action=login`. Selecting the English DOORS Wiki uploads the same file to every configured international wiki. The upload comment is `Requested by <@username> (<user ID>)`, and each file page gets a `== Summary ==` section with the Discord attribution notice plus the optional description, followed by `== Licensing ==` and `{{License|<option>}}`.
+Both plain passwords and bot passwords (`User@BotName`) work through `action=login`. Selecting the English DOORS Wiki uploads the file only to that wiki. The upload comment is `Requested by <@username> (<user ID>)`, and each file page gets a `== Summary ==` section with the Discord attribution notice plus the optional description, followed by `== Licensing ==` and `{{License|<option>}}`.
 
 Image modifications (crop, square, monochrome, flips, rotations) use [`sharp`](https://sharp.pixelplumbing.com/); non-image files such as `.ogg` and `.mp3` are uploaded unchanged. SVG files that are modified are uploaded as PNG so the transformed pixels have a matching extension.
 

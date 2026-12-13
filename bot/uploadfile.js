@@ -14,11 +14,15 @@ const {
     ButtonBuilder,
     ButtonStyle,
     CheckboxGroupBuilder,
+    ContainerBuilder,
     FileUploadBuilder,
     LabelBuilder,
+    MediaGalleryBuilder,
+    MediaGalleryItemBuilder,
     MessageFlags,
     ModalBuilder,
     StringSelectMenuBuilder,
+    TextDisplayBuilder,
     TextInputBuilder,
     TextInputStyle
 } = require("discord.js");
@@ -32,7 +36,7 @@ const COMMAND_NAME = "upload";
 const UPLOAD_MODAL_ID = "upload:modal";
 const MODIFICATIONS_MODAL_PREFIX = "upload:modsmodal:";
 
-const WIKI_OPTION_DESCRIPTION = "When uploading to the English DOORS Wiki, it will be relayed to all international wikis.";
+const WIKI_OPTION_DESCRIPTION = "Choose the wiki to upload the files to.";
 const LICENSE_DESCRIPTION = "By default, it will use the unknown license template.";
 const SUMMARY_DESCRIPTION = "Make it concise and brief. Line breaks supported. Do not add nonsensical information or spam.";
 
@@ -185,7 +189,7 @@ function buildUploadModal() {
         .addOptions(Object.entries(WIKIS).map(([key, wiki]) => ({
             label: wiki.name,
             value: key,
-            description: key === "en" ? "Relayed to all international DOORS wikis" : "Upload only to this wiki"
+            description: "Upload only to this wiki"
         })));
 
     const fileUpload = new FileUploadBuilder()
@@ -387,7 +391,7 @@ async function handleModificationsModal(interaction) {
         }).catch(() => {});
     }
 
-    const values = interaction.fields.getCheckboxGroup("upload:mods") || [];
+    const values = interaction.fields.getStringSelectValues("upload:mods") || [];
     pending.modifications = values.filter(value => MODIFICATION_VALUES.has(value));
 
     try {
@@ -489,13 +493,15 @@ async function handleUploadButton(interaction) {
 }
 
 function buildModificationsModal(pending) {
-    const checkboxGroup = new CheckboxGroupBuilder()
+    const selectMenu = new StringSelectMenuBuilder()
         .setCustomId("upload:mods")
+        .setPlaceholder("Choose modifications")
         .setMinValues(0)
         .setMaxValues(MODIFICATIONS.length)
         .setRequired(false)
-        .setOptions(MODIFICATIONS.map(option => ({
-            ...option,
+        .addOptions(MODIFICATIONS.map(option => ({
+            label: option.label,
+            value: option.value,
             default: pending.modifications.includes(option.value)
         })));
 
@@ -506,7 +512,7 @@ function buildModificationsModal(pending) {
             new LabelBuilder()
                 .setLabel("Other modifications")
                 .setDescription("Optional image changes applied before upload.")
-                .setCheckboxGroupComponent(checkboxGroup)
+                .setStringSelectMenuComponent(selectMenu)
         );
 }
 
@@ -544,11 +550,27 @@ function buildApprovalPayload(pending, extra = {}) {
         "**Summary:**",
         description,
         "",
-        fileExists ? "-# ⚠️ File already exists on ${targetNames}. Override description?" : "",
+        fileExists ? `-# ⚠️ File already exists on ${targetNames}. Override description?` : "",
         fileExists ? "-# **Keep existing categories** - preserves any [[Category:...]] templates from the current file page" : "",
         fileExists ? "-# **Override description** - replaces the description while keeping existing categories" : "",
         "-# Use **Image modifications** to change optional edits, then press **Approve upload**."
     ];
+
+    // Build a Components v2 container: text display, media gallery, and action row.
+    const container = new ContainerBuilder();
+
+    const textContent = truncateText(lines.join("\n"), 1900);
+    const textDisplay = new TextDisplayBuilder().setContent(textContent);
+    container.addTextDisplayComponents(textDisplay);
+
+    const previewFiles = pending.files.filter(file => isImageFile(file) && file.url);
+    if (previewFiles.length > 0) {
+        const mediaGallery = new MediaGalleryBuilder();
+        for (const file of previewFiles) {
+            mediaGallery.addItems(new MediaGalleryItemBuilder().setURL(file.url));
+        }
+        container.addMediaGalleryComponents(mediaGallery);
+    }
 
     const row = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
@@ -564,10 +586,11 @@ function buildApprovalPayload(pending, extra = {}) {
             .setLabel("Cancel")
             .setStyle(ButtonStyle.Danger)
     );
+    container.addActionRowComponents(row);
 
     return {
-        content: truncateText(lines.join("\n"), 1900),
-        components: [row],
+        components: [container],
+        flags: MessageFlags.IsComponentsV2,
         allowedMentions: { parse: [], repliedUser: false }
     };
 }
@@ -606,7 +629,8 @@ async function downloadAttachment(attachment, customFilename) {
         filename: sanitizeFilename(effectiveFilename, mime),
         mime,
         buffer,
-        source: "discord"
+        source: "discord",
+        url: attachment.url
     };
 }
 
@@ -644,7 +668,8 @@ async function downloadUrl(rawUrl, customFilename) {
         filename: sanitizeFilename(effectiveFilename, mime),
         mime,
         buffer,
-        sourceUrl: url.toString()
+        sourceUrl: url.toString(),
+        url: url.toString()
     };
 }
 
@@ -748,9 +773,6 @@ function isImageFile(file) {
 }
 
 function getTargetWikiKeys(wikiKey) {
-    if (wikiKey === "en" && WIKIS.en) {
-        return Object.keys(WIKIS);
-    }
     return [wikiKey];
 }
 
