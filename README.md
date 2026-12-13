@@ -190,7 +190,7 @@ Notes:
 
 ## File uploads
 
-`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). The command requires a `name` parameter; use `-` to let the bot auto-generate the file name. A leading `File:` prefix in the name is optional and will be removed. It then opens a modal for the target wiki, files, optional direct URL, license, and summary. Because Discord allows at most five modal components, the optional image modifications are collected from a second modal (a string select that allows multiple selections) opened from the approval preview.
+`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). The command requires a `name` parameter; use `-` to let the bot auto-generate the file name. A leading `File:` prefix in the name is optional and will be removed. It then opens a modal for the target wiki, files, optional direct URL, license, and summary. The approval preview is a Components v2 container that shows the upload summary as text, previews image files in a media gallery, and includes a string select (custom id `upload:mods`) for the image modifications plus the Approve/Cancel buttons.
 
 After the modal is submitted, the bot downloads the files into memory and shows an ephemeral preview. The requesting user must approve the preview before anything is uploaded. Once the upload finishes, a non-ephemeral message is sent in the current channel: `uploaded to the <wiki list>!` (e.g. `uploaded to the DOORS Wiki, Doors Wiki (International)`) followed by one container per uploaded file (built by the same code as `/parse file`), each with a button linking to that file page.
 

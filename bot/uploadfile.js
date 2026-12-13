@@ -189,7 +189,7 @@ function buildUploadModal() {
         .addOptions(Object.entries(WIKIS).map(([key, wiki]) => ({
             label: wiki.name,
             value: key,
-            description: "Upload only to this wiki"
+            description: String(wiki.baseUrl || key).replace(/^https?:\/\//, "")
         })));
 
     const fileUpload = new FileUploadBuilder()
@@ -518,10 +518,6 @@ function buildModificationsModal(pending) {
 
 function buildApprovalPayload(pending, extra = {}) {
     const { fileExists = false, existingFileInfo = {} } = extra;
-    const targetNames = pending.targetWikiKeys
-        .map(key => WIKIS[key]?.name || key)
-        .join(", ");
-    const sourceWiki = WIKIS[pending.wikiKey]?.name || pending.wikiKey;
 
     const fileLines = pending.files.map((file, index) => {
         const kind = isImageFile(file) ? "" : " (non-image)";
@@ -538,9 +534,6 @@ function buildApprovalPayload(pending, extra = {}) {
 
     const lines = [
         "## Upload preview",
-        `**Wiki:** ${sourceWiki}${pending.targetWikiKeys.length > 1 ? ` — relayed to ${pending.targetWikiKeys.length} wikis` : ""}`,
-        `**Targets:** ${targetNames}`,
-        "",
         "**Files:**",
         ...fileLines,
         "",
@@ -549,10 +542,6 @@ function buildApprovalPayload(pending, extra = {}) {
         "",
         "**Summary:**",
         description,
-        "",
-        fileExists ? `-# ⚠️ File already exists on ${targetNames}. Override description?` : "",
-        fileExists ? "-# **Keep existing categories** - preserves any [[Category:...]] templates from the current file page" : "",
-        fileExists ? "-# **Override description** - replaces the description while keeping existing categories" : "",
         "-# Use **Image modifications** to change optional edits, then press **Approve upload**."
     ];
 
@@ -572,11 +561,20 @@ function buildApprovalPayload(pending, extra = {}) {
         container.addMediaGalleryComponents(mediaGallery);
     }
 
+    const modsSelect = new StringSelectMenuBuilder()
+        .setCustomId("upload:mods")
+        .setPlaceholder("Image modifications")
+        .setMinValues(0)
+        .setMaxValues(MODIFICATIONS.length)
+        .setRequired(false)
+        .addOptions(MODIFICATIONS.map(option => ({
+            label: option.label,
+            value: option.value,
+            default: pending.modifications.includes(option.value)
+        })));
+
     const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId(`upload:mods:${pending.id}`)
-            .setLabel("Image modifications")
-            .setStyle(ButtonStyle.Secondary),
+        modsSelect,
         new ButtonBuilder()
             .setCustomId(`upload:approve:${pending.id}`)
             .setLabel("Approve upload")
