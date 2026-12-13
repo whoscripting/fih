@@ -75,7 +75,7 @@ const uploadCommand = {
     options: [
         {
             name: 'name',
-            description: "Required. Use '-' to let the bot auto-generate the file name. Do not include 'File:'.",
+            description: "Required. Use '-' to auto-generate. 'File:' prefix is optional and will be removed.",
             type: 3,
             required: true
         }
@@ -152,9 +152,12 @@ async function handleUploadCommand(interaction) {
         ? interaction.options.getString("name")
         : null;
     if (nameOption) {
-        const trimmed = nameOption.trim();
-        if (trimmed !== "-") {
-            commandProvidedFilename = trimmed;
+        let value = nameOption.trim();
+        if (/^file:/i.test(value)) {
+            value = value.replace(/^file:/i, "").trim();
+        }
+        if (value && value !== "-") {
+            commandProvidedFilename = value;
         }
     }
 
