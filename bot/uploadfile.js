@@ -75,7 +75,7 @@ const uploadCommand = {
     options: [
         {
             name: 'name',
-            description: "Required. Use '-' to let the bot auto-generate the file name.",
+            description: "Required. Use '-' to let the bot auto-generate the file name. Do not include 'File:'.",
             type: 3,
             required: true
         }
