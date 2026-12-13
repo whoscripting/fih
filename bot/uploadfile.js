@@ -1418,7 +1418,7 @@ async function sendUploadResults(interaction, pending, results) {
     // messages cannot use `content`, so the header is a top-level Text Display,
     // followed by one container per uploaded file.
     const wikiNames = pending.targetWikiKeys.map(k => WIKIS[k]?.name || k).join(", ");
-    const header = new TextDisplayBuilder().setContent(`uploaded to the ${wikiNames}!`);
+    const header = new TextDisplayBuilder().setContent(`@${pending.username} uploaded to the ${wikiNames}!`);
     let message = null;
     if (pending.loadingMessage) {
         message = await pending.loadingMessage.edit({
