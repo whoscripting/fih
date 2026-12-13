@@ -63,6 +63,7 @@ const MODIFICATION_VALUES = new Set(MODIFICATIONS.map(o => o.value));
 
 const pendingUploads = new Map();
 const sessionCache = new Map();
+let commandProvidedFilename = null;
 
 class UploadError extends Error {}
 
@@ -71,7 +72,14 @@ const uploadCommand = {
     description: "Upload a file to the DOORS wikis",
     integrationTypes: [0],
     contexts: [0],
-    options: []
+    options: [
+        {
+            name: 'name',
+            description: "Optional file name. If omitted, auto-generated. Do not include 'File:'.",
+            type: 3,
+            required: false
+        }
+    ]
 };
 
 async function registerUploadCommand(client) {
@@ -138,6 +146,12 @@ async function handleUploadCommand(interaction) {
             flags: MessageFlags.Ephemeral
         }).catch(() => {});
     }
+
+    commandProvidedFilename = null;
+    const nameOption = interaction.options.data.some(option => option.name === "name")
+        ? interaction.options.getString("name")
+        : null;
+    if (nameOption) commandProvidedFilename = nameOption;
 
     try {
         await interaction.showModal(buildUploadModal());
@@ -252,13 +266,15 @@ async function handleUploadModal(interaction) {
 
         const description = (interaction.fields.getTextInputValue("upload:description") || "").trim();
 
+        const customFilename = commandProvidedFilename || null;
+
         let files = [];
         if (uploadedFiles.size > 0) {
             for (const attachment of uploadedFiles.values()) {
-                files.push(await downloadAttachment(attachment));
+                files.push(await downloadAttachment(attachment, customFilename));
             }
         } else {
-            files.push(await downloadUrl(imageUrl));
+            files.push(await downloadUrl(imageUrl, customFilename));
         }
 
         const totalBytes = files.reduce((sum, file) => sum + file.buffer.length, 0);
@@ -283,7 +299,7 @@ async function handleUploadModal(interaction) {
         // Check if file already exists on target wiki(s)
         const existingFileInfo = {};
         for (const wikiKey of targetWikiKeys) {
-            const filename = files[0].filename;
+            const filename = customFilename || files[0].filename;
             existingFileInfo[wikiKey] = await fileExistsOnWiki(wikiKey, filename);
         }
         const fileExists = targetWikiKeys.some(key => existingFileInfo[key]);
@@ -564,7 +580,7 @@ function buildFileWikitext(user, description, license) {
 
 // FILE PREPARATION
 
-async function downloadAttachment(attachment) {
+async function downloadAttachment(attachment, customFilename) {
     if (!attachment?.url) {
         throw new UploadError("Discord did not provide a download URL for one of the uploaded files.");
     }
@@ -576,7 +592,7 @@ async function downloadAttachment(attachment) {
 
     const buffer = await downloadToBuffer(attachment.url, MAX_FILE_BYTES, attachment.name || "file");
     const mime = normalizeMime(attachment.contentType) || inferMimeFromFilename(attachment.name);
-    const effectiveFilename = attachment.name || filenameFromUrl(attachment.url);
+    const effectiveFilename = customFilename || (attachment.name || filenameFromUrl(attachment.url));
 
     return {
         filename: sanitizeFilename(effectiveFilename, mime),
@@ -586,7 +602,7 @@ async function downloadAttachment(attachment) {
     };
 }
 
-async function downloadUrl(rawUrl) {
+async function downloadUrl(rawUrl, customFilename) {
     let url;
     try {
         url = new URL(rawUrl);
@@ -612,7 +628,7 @@ async function downloadUrl(rawUrl) {
     }
 
     const mime = normalizeMime(res.headers.get("content-type")) || inferMimeFromFilename(url.pathname);
-    const effectiveFilename = filenameFromUrl(url.toString(), res.headers.get("content-disposition"));
+    const effectiveFilename = customFilename || filenameFromUrl(url.toString(), res.headers.get("content-disposition"));
 
     const buffer = await readResponseBuffer(res, MAX_FILE_BYTES, url.pathname);
 
