@@ -781,7 +781,15 @@ async function buildApprovalPayload(pending, extra = {}, options = {}) {
         lines.push("-# ⚠️ A file with this name already exists on this wiki. Its description will be overridden and its categories kept.");
     }
 
-    lines.push("-# Use **Image modifications** to change optional edits, then press **Approve upload**.");
+    // Only offer modifications when at least one file can actually be edited
+    // (GIFs, videos, audio and other non-image files are uploaded unchanged).
+    const canModify = pending.files.some(isModifiableFile);
+
+    if (canModify) {
+        lines.push("-# Use **Image modifications** to change optional edits, then press **Approve upload**.");
+    } else {
+        lines.push("-# Press **Approve upload** to upload.");
+    }
 
     // Build a Components v2 container: text display, media gallery, and action row.
     const container = new ContainerBuilder();
@@ -806,19 +814,23 @@ async function buildApprovalPayload(pending, extra = {}, options = {}) {
         container.addMediaGalleryComponents(mediaGallery);
     }
 
-    const modsSelect = new StringSelectMenuBuilder()
-        .setCustomId(`upload:mods:${pending.id}`)
-        .setPlaceholder("Image modifications")
-        .setMinValues(0)
-        .setMaxValues(MODIFICATIONS.length)
-        .setRequired(false)
-        .addOptions(MODIFICATIONS.map(option => ({
-            label: option.label,
-            value: option.value,
-            default: pending.modifications.includes(option.value)
-        })));
+    // Only offer modifications when at least one file can actually be edited
+    // (GIFs, videos, audio and other non-image files are uploaded unchanged).
+    if (canModify) {
+        const modsSelect = new StringSelectMenuBuilder()
+            .setCustomId(`upload:mods:${pending.id}`)
+            .setPlaceholder("Image modifications")
+            .setMinValues(0)
+            .setMaxValues(MODIFICATIONS.length)
+            .setRequired(false)
+            .addOptions(MODIFICATIONS.map(option => ({
+                label: option.label,
+                value: option.value,
+                default: pending.modifications.includes(option.value)
+            })));
 
-    container.addActionRowComponents(new ActionRowBuilder().addComponents(modsSelect));
+        container.addActionRowComponents(new ActionRowBuilder().addComponents(modsSelect));
+    }
 
     const buttonsRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
@@ -1045,6 +1057,18 @@ function inferMimeFromFilename(filename) {
 function isImageFile(file) {
     return normalizeMime(file.mime).startsWith("image/")
         || IMAGE_EXTENSIONS.has(path.extname(file.filename).toLowerCase());
+}
+
+/**
+ * Whether image modifications can be offered for this file. GIFs are
+ * excluded (they are animated), as are videos, audio and non-media files.
+ */
+function isModifiableFile(file) {
+    const mime = normalizeMime(file.mime);
+    const extension = path.extname(file.filename).toLowerCase();
+    if (mime === "image/gif" || extension === ".gif") return false;
+    if (mime.startsWith("video/") || mime.startsWith("audio/")) return false;
+    return isImageFile(file);
 }
 
 function getTargetWikiKeys(wikiKey) {
