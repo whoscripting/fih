@@ -201,7 +201,7 @@ Uploads use a MediaWiki bot account from the environment. In GitHub Actions, add
 
 Both plain passwords and bot passwords (`User@BotName`) work through `action=login`. The upload comment is `Requested by <@username> (<user ID>)`, and each file page gets a `== Summary ==` section with the Discord attribution notice plus the optional description, followed by `== Licensing ==` and `{{License|<option>}}`.
 
-Image modifications (crop, square, grayscale, flips, rotations) use [`sharp`](https://sharp.pixelplumbing.com/); non-image files such as `.ogg` and `.mp3` are uploaded unchanged. SVG files that are modified are uploaded as PNG so the transformed pixels have a matching extension.
+Image modifications (crop, square, monochrome, flips, rotations) use [`sharp`](https://sharp.pixelplumbing.com/); non-image files such as `.ogg` and `.mp3` are uploaded unchanged. SVGs are never modified: the URL field also accepts raw `<svg>` markup (formatted with indentation before upload), and SVG previews are rendered as transparent WEBP images.
 
 ## Web server and Instatus
 

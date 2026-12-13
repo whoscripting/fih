@@ -244,8 +244,8 @@ function buildUploadModal(loadingMessageId) {
         .setCustomId("upload:url")
         .setStyle(TextInputStyle.Short)
         .setRequired(false)
-        .setMaxLength(2048)
-        .setPlaceholder("https://example.com/image.png");
+        .setMaxLength(4000)
+        .setPlaceholder("https://example.com/image.png or <svg> markup");
 
     const licenseGroup = new CheckboxGroupBuilder()
         .setCustomId("upload:license")
@@ -275,7 +275,7 @@ function buildUploadModal(loadingMessageId) {
                 .setFileUploadComponent(fileUpload),
             new LabelBuilder()
                 .setLabel("...or upload an image URL")
-                .setDescription("Use a direct link instead of uploading a file above.")
+                .setDescription("Use a direct link, or paste SVG markup, instead of uploading a file above.")
                 .setTextInputComponent(urlInput),
             new LabelBuilder()
                 .setLabel("Set a license")
@@ -331,6 +331,8 @@ async function handleUploadModal(interaction) {
             for (const attachment of uploadedFiles.values()) {
                 files.push(await downloadAttachment(attachment, customFilename));
             }
+        } else if (isSvgMarkup(imageUrl)) {
+            files.push(createSvgFileFromMarkup(imageUrl, customFilename));
         } else {
             files.push(await downloadUrl(imageUrl, customFilename));
         }
@@ -536,8 +538,7 @@ async function handleModsSelect(interaction) {
     try {
         await interaction.update(await buildApprovalPayload(
             pending,
-            { fileExists: pending.fileExists, existingFileInfo: pending.existingFileInfo },
-            { attachPreview: true }
+            { fileExists: pending.fileExists, existingFileInfo: pending.existingFileInfo }
         ));
     } catch (err) {
         console.error("Failed to refresh upload preview after modifications:", err);
@@ -750,7 +751,7 @@ function buildModificationsModal(pending) {
         );
 }
 
-async function buildApprovalPayload(pending, extra = {}, options = {}) {
+async function buildApprovalPayload(pending, extra = {}) {
     const { fileExists = false, existingFileInfo = {} } = extra;
     const fileLines = pending.files.map((file, index) => {
         const kind = isImageFile(file) ? "" : " (non-image)";
@@ -798,14 +799,20 @@ async function buildApprovalPayload(pending, extra = {}, options = {}) {
     const textDisplay = new TextDisplayBuilder().setContent(textContent);
     container.addTextDisplayComponents(textDisplay);
 
-    // Preview the files, with the selected modifications applied when possible.
-    let galleryUrls = pending.files.filter(file => isImageFile(file) && file.url).map(file => file.url);
-    let previewFiles = [];
-    if (options.attachPreview) {
-        const preview = await buildPreviewAttachments(pending);
-        previewFiles = preview.files;
-        if (preview.urls.length > 0) galleryUrls = preview.urls;
-    }
+    // Preview the files. SVGs are rasterized to transparent WEBPs, and any
+    // selected modifications are applied before rendering.
+    const preview = await buildPreviewAttachments(pending);
+    const previewFiles = preview.files;
+    const galleryUrls = [];
+    pending.files.forEach((file, index) => {
+        if (!isImageFile(file)) return;
+        const previewUrl = preview.urlByFileIndex.get(index);
+        if (previewUrl) {
+            galleryUrls.push(previewUrl);
+        } else if (file.url) {
+            galleryUrls.push(file.url);
+        }
+    });
     if (galleryUrls.length > 0) {
         const mediaGallery = new MediaGalleryBuilder();
         for (const url of galleryUrls) {
@@ -862,22 +869,42 @@ async function buildApprovalPayload(pending, extra = {}, options = {}) {
 
 async function buildPreviewAttachments(pending) {
     const files = [];
-    const urls = [];
-    if (!sharp || pending.modifications.length === 0) return { files, urls };
+    const urlByFileIndex = new Map();
+    if (!sharp) return { files, urlByFileIndex };
 
-    for (const file of pending.files) {
-        if (!isImageFile(file)) continue;
+    for (let index = 0; index < pending.files.length; index++) {
+        const file = pending.files[index];
+        // GIFs keep their CDN URL so their animation still plays.
+        if (!isImageFile(file) || isGifFile(file)) continue;
+
         try {
-            const output = await applyModifications(file, pending.modifications);
-            const extension = path.extname(output.filename).toLowerCase() || ".png";
+            const fromSvg = isSvgFile(file);
+            // Rasterize SVGs at a higher density so the preview is crisp.
+            const baseBuffer = fromSvg
+                ? await sharp(file.buffer, { density: 192 }).png().toBuffer()
+                : file.buffer;
+            const working = { ...file, buffer: baseBuffer, mime: fromSvg ? "image/png" : file.mime };
+
+            const output = pending.modifications.length
+                ? await applyModifications(working, pending.modifications)
+                : working;
+
+            let buffer = output.buffer;
+            let extension = path.extname(output.filename).toLowerCase() || ".png";
+            if (fromSvg) {
+                // SVGs preview as WEBP with a transparent background.
+                buffer = await sharp(output.buffer).webp().toBuffer();
+                extension = ".webp";
+            }
+
             const name = `preview-${Date.now()}-${files.length + 1}${extension}`;
-            files.push({ attachment: output.buffer, name });
-            urls.push(`attachment://${name}`);
+            files.push({ attachment: buffer, name });
+            urlByFileIndex.set(index, `attachment://${name}`);
         } catch (err) {
-            console.warn("Could not build a modification preview:", err.message);
+            console.warn("Could not build a file preview:", err.message);
         }
     }
-    return { files, urls };
+    return { files, urlByFileIndex };
 }
 
 // WIKITEXT
@@ -1000,7 +1027,7 @@ async function readResponseBuffer(res, maxBytes, label) {
 function sanitizeFilename(name, mime) {
     let filename = String(name || "").split(/[\\/]/).pop() || "";
     filename = filename
-        .replace(/[#<>[\\]|{}:]/g, "_")
+        .replace(/[#<>[\]|{}:]/g, "_")
         .replace(/[\u0000-\u001f\u007f]/g, "")
         .trim()
         .replace(/[. ]+$/g, "");
@@ -1059,11 +1086,108 @@ function isImageFile(file) {
         || IMAGE_EXTENSIONS.has(path.extname(file.filename).toLowerCase());
 }
 
+function isSvgFile(file) {
+    return normalizeMime(file.mime) === "image/svg+xml"
+        || path.extname(file.filename).toLowerCase() === ".svg";
+}
+
+function isGifFile(file) {
+    return normalizeMime(file.mime) === "image/gif"
+        || path.extname(file.filename).toLowerCase() === ".gif";
+}
+
+function isSvgMarkup(value) {
+    return /<svg[\s>]/i.test(String(value || "").slice(0, 500));
+}
+
 /**
- * Whether image modifications can be offered for this file. GIFs are
- * excluded (they are animated), as are videos, audio and non-media files.
+ * Formats SVG markup with indentation. The URL field is single-line, so the
+ * markup arrives on one line and is expanded here before it is uploaded.
+ */
+function formatSvg(markup) {
+    const input = String(markup || "").replace(/\r\n?/g, "\n").trim();
+    if (!input) return "";
+
+    // Split into tags and text, respecting quoted attribute values.
+    const tokens = [];
+    let text = "";
+    let i = 0;
+    while (i < input.length) {
+        const lt = input.indexOf("<", i);
+        if (lt === -1) {
+            text += input.slice(i);
+            break;
+        }
+        if (lt > i) text += input.slice(i, lt);
+
+        let j = lt + 1;
+        let quote = null;
+        while (j < input.length) {
+            const char = input[j];
+            if (quote) {
+                if (char === quote) quote = null;
+            } else if (char === '"' || char === "'") {
+                quote = char;
+            } else if (char === ">") {
+                break;
+            }
+            j++;
+        }
+        if (j >= input.length) {
+            text += input.slice(lt);
+            break;
+        }
+
+        if (text.trim()) tokens.push(text.trim());
+        text = "";
+        tokens.push(input.slice(lt, j + 1));
+        i = j + 1;
+    }
+    if (text.trim()) tokens.push(text.trim());
+
+    const lines = [];
+    let depth = 0;
+    for (const token of tokens) {
+        if (/^<\//.test(token)) {
+            depth = Math.max(0, depth - 1);
+            lines.push("    ".repeat(depth) + token);
+        } else if (/^<[!?]/.test(token) || /\/>$/.test(token)) {
+            lines.push("    ".repeat(depth) + token);
+        } else if (/^</.test(token)) {
+            lines.push("    ".repeat(depth) + token);
+            depth++;
+        } else {
+            lines.push("    ".repeat(depth) + token);
+        }
+    }
+
+    return lines.join("\n") + "\n";
+}
+
+/**
+ * Turns pasted SVG markup from the URL field into an uploadable SVG file.
+ */
+function createSvgFileFromMarkup(markup, customFilename) {
+    const formatted = formatSvg(markup);
+    if (!/^\s*<svg[\s>]/i.test(formatted)) {
+        throw new UploadError("That does not look like a valid SVG.");
+    }
+
+    const base = String(customFilename || "upload").replace(/^file:/i, "").replace(/\.[^./\\]*$/, "") || "upload";
+    return {
+        filename: sanitizeFilename(`${base}.svg`, "image/svg+xml"),
+        mime: "image/svg+xml",
+        buffer: Buffer.from(formatted, "utf8"),
+        source: "svg"
+    };
+}
+
+/**
+ * Whether image modifications can be offered for this file. SVGs are
+ * excluded, as are GIFs (animated), videos, audio and non-media files.
  */
 function isModifiableFile(file) {
+    if (isSvgFile(file)) return false;
     const mime = normalizeMime(file.mime);
     const extension = path.extname(file.filename).toLowerCase();
     if (mime === "image/gif" || extension === ".gif") return false;
@@ -1292,7 +1416,7 @@ async function getWikiFileUrl(wikiKey, filename) {
 // IMAGE MODIFICATIONS (sharp)
 
 async function applyModifications(file, modifications) {
-    if (!modifications.length || !isImageFile(file)) return file;
+    if (!modifications.length || !isImageFile(file) || isSvgFile(file)) return file;
     if (!sharp) throw new UploadError("Image modifications are unavailable because the sharp package is not installed.");
     let working = file.buffer;
     let pipeline = sharp(working, { animated: false });
@@ -1324,14 +1448,7 @@ async function applyModifications(file, modifications) {
 
     working = await pipeline.toBuffer();
 
-    let filename = file.filename;
-    let mime = file.mime;
-    if (isImageFile(file) && path.extname(file.filename).toLowerCase() === ".svg") {
-        filename = filename.replace(/\.svg$/i, ".png");
-        mime = "image/png";
-    }
-
-    return { ...file, filename, mime, buffer: working };
+    return { ...file, buffer: working };
 }
 
 function dedupeFilenames(files) {
