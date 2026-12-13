@@ -190,9 +190,9 @@ Notes:
 
 ## File uploads
 
-`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). The command requires a `name` parameter; use `-` to let the bot auto-generate the file name. A leading `File:` prefix in the name is optional and will be removed. It then opens a modal for the target wiki, files, optional direct URL, license, and summary. The approval preview is a Components v2 container that shows the upload summary as text, previews image files in a media gallery, and includes a string select (custom id `upload:mods`) for the image modifications plus the Approve/Cancel buttons. Changing the select re-renders the preview with the selected modifications applied. When a file with the same name already exists, the preview notes that its description will be overridden and its categories kept.
+`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). The command requires a `name` parameter; use `-` to let the bot auto-generate the file name. A leading `File:` prefix in the name is optional and will be removed. Running it posts a public `loading!` message and opens a modal for the target wiki, files, optional direct URL, license, and summary. The approval preview is a separate ephemeral Components v2 container that shows the upload summary as text, previews image files in a media gallery, and includes a string select (custom id `upload:mods`) for the image modifications plus Rename/Approve/Cancel buttons. Changing the select re-renders the preview with the selected modifications applied, and Rename opens a modal for renaming the files. When a file with the same name already exists, the preview notes that its description will be overridden and its categories kept.
 
-After the modal is submitted, the bot downloads the files into memory and shows an ephemeral preview. The requesting user must approve the preview before anything is uploaded. Once the upload finishes, a non-ephemeral message is sent in the current channel: `uploaded to the <wiki list>!` (e.g. `uploaded to the DOORS Wiki, Doors Wiki (International)`) followed by one container per uploaded file (built by the same code as `/parse file`), each with a button linking to that file page.
+After the modal is submitted, the bot downloads the files into memory and shows an ephemeral preview. The requesting user must approve the preview before anything is uploaded. Once the upload finishes, the public `loading!` message is edited into `uploaded to the <wiki list>!` (e.g. `uploaded to the DOORS Wiki`) followed by one container per uploaded file (built by the same code as `/parse file`), each with a button linking to that file page. Cancelling deletes the `loading!` message.
 
 Uploads use a MediaWiki bot account from the environment. In GitHub Actions, add these repository secrets so they are exposed as environment variables:
 
@@ -201,7 +201,7 @@ Uploads use a MediaWiki bot account from the environment. In GitHub Actions, add
 
 Both plain passwords and bot passwords (`User@BotName`) work through `action=login`. The upload comment is `Requested by <@username> (<user ID>)`, and each file page gets a `== Summary ==` section with the Discord attribution notice plus the optional description, followed by `== Licensing ==` and `{{License|<option>}}`.
 
-Image modifications (crop, square, monochrome, flips, rotations) use [`sharp`](https://sharp.pixelplumbing.com/); non-image files such as `.ogg` and `.mp3` are uploaded unchanged. SVG files that are modified are uploaded as PNG so the transformed pixels have a matching extension.
+Image modifications (crop, square, grayscale, flips, rotations) use [`sharp`](https://sharp.pixelplumbing.com/); non-image files such as `.ogg` and `.mp3` are uploaded unchanged. SVG files that are modified are uploaded as PNG so the transformed pixels have a matching extension.
 
 ## Web server and Instatus
 
