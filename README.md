@@ -199,7 +199,7 @@ Uploads use a MediaWiki bot account from the environment. In GitHub Actions, add
 - `WIKI_BOT_USERNAME` and `WIKI_BOT_PASSWORD`
 - Optional per-wiki overrides: `WIKI_BOT_USERNAME_EN` / `WIKI_BOT_PASSWORD_EN`, `..._ZH`, `..._PT_BR`, `..._FR`, `..._PL`, `..._DE`, `..._RU`
 
-Both plain passwords and bot passwords (`User@BotName`) work through `action=login`. Selecting the English DOORS Wiki uploads the file only to that wiki. The upload comment is `Requested by <@username> (<user ID>)`, and each file page gets a `== Summary ==` section with the Discord attribution notice plus the optional description, followed by `== Licensing ==` and `{{License|<option>}}`.
+Both plain passwords and bot passwords (`User@BotName`) work through `action=login`. The upload comment is `Requested by <@username> (<user ID>)`, and each file page gets a `== Summary ==` section with the Discord attribution notice plus the optional description, followed by `== Licensing ==` and `{{License|<option>}}`.
 
 Image modifications (crop, square, monochrome, flips, rotations) use [`sharp`](https://sharp.pixelplumbing.com/); non-image files such as `.ogg` and `.mp3` are uploaded unchanged. SVG files that are modified are uploaded as PNG so the transformed pixels have a matching extension.
 
