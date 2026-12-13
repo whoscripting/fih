@@ -33,14 +33,14 @@ const { startEventTracker } = require("./functions/eventTracker.js");
 
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 
-// -------------------- UTILITIES --------------------
+// UTILITIES
 const PREFIX_WIKI_MAP = Object.keys(WIKIS).reduce((acc, key) => {
     const prefix = WIKIS[key].prefix;
     if (prefix) acc[prefix] = key;
     return acc;
 }, {});
 
-// -------------------- CLIENT SETUP --------------------
+// CLIENT SETUP
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
