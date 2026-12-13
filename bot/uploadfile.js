@@ -179,6 +179,10 @@ async function handleUploadCommand(interaction) {
 
     const loadingMessage = await sendLoadingMessage(interaction);
 
+    // Give Discord a moment to render the plain "loading!" message before the
+    // modal opens on top of it. The interaction must be answered within 3s.
+    if (loadingMessage) await delay(800);
+
     try {
         await interaction.showModal(buildUploadModal(loadingMessage?.id));
     } catch (err) {
@@ -684,11 +688,21 @@ async function handleUploadButton(interaction) {
             `Uploading ${pending.files.length} file${pending.files.length === 1 ? "" : "s"} to ${pending.targetWikiKeys.length} wiki${pending.targetWikiKeys.length === 1 ? "" : "s"}...`
         )).catch(() => {});
 
+        // Show progress on the public message too.
+        await pending.loadingMessage?.edit({
+            content: "uploading...",
+            allowedMentions: { parse: [], repliedUser: false }
+        }).catch(() => {});
+
         try {
             const results = await processAndUpload(pending);
             await sendUploadResults(interaction, pending, results);
         } catch (err) {
             console.error("Unexpected error while uploading:", err);
+            await pending.loadingMessage?.edit({
+                content: "upload failed. check the bot logs.",
+                allowedMentions: { parse: [], repliedUser: false }
+            }).catch(() => {});
             await interaction.editReply(buildNoticePayload("An unexpected error occurred while uploading. Check the bot logs for details.")).catch(() => {});
         }
         return;
