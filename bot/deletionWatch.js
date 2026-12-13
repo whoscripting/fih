@@ -23,10 +23,13 @@
 //      previous check are still present, an extra plain message is sent afterwards
 //      (no heading, no role ping): "[Name](<url>), [Name](<url>) have not been
 //      deleted since the previous check." When the category is empty again after
-//      having members, a plain "All pages have been deleted. Whew!" is sent instead.
+//      having members, a plain "all files have been deleted. congrats!" is sent instead.
 //   7. Every check also edits previously sent messages: candidates that
 //      disappeared from the category get their line (or link in the stale
-//      reminder) wrapped in ||~~...~~|| to comment them out.
+//      reminder) wrapped in ||~~...~~|| to comment them out. When a message's
+//      edit would exceed Discord's 2000 char limit, the message is instead
+//      overwritten with a summary ("N files are remaining [candidates for
+//      deletion](<url>)").
 
 const fs = require("fs");
 const path = require("path");
@@ -50,6 +53,14 @@ const HEADER = "## New pages for deletion";
 // single post with this title. The starter message is only sent when creating it.
 const FORUM_POST_TITLE = "New pages for deletion";
 const FORUM_STARTER_MESSAGE = "This post will notify future files that are candidates for deletion.";
+// The category the watcher tracks; used in the overwrite summary below.
+const CATEGORY_URL = "https://doorsgame.wiki/wiki/Category:Candidates_for_deletion";
+// Plain message sent when the category becomes empty again.
+const ALL_DELETED_MESSAGE = "all files have been deleted. congrats!";
+
+function buildRemainingSummary(count) {
+    return `${count} files are remaining [candidates for deletion](<${CATEGORY_URL}>)`;
+}
 
 const getBotUserAgent = () => `${getBotName()} Discord bot`;
 
@@ -403,6 +414,14 @@ async function strikeDeletedCandidates(target, messages, currentMemberSet) {
                 unit.struck = true;
             }
 
+            // Discord rejects edits whose content exceeds the 2000 char limit.
+            // When striking would push the message over the limit, overwrite
+            // the whole message with a summary of the category instead.
+            if (content.length > MAX_MESSAGE_LENGTH) {
+                content = buildRemainingSummary(currentMemberSet.size);
+                units.forEach(unit => { unit.struck = true; });
+            }
+
             if (content !== fetched.content) await fetched.edit(content);
         } catch (err) {
             console.warn(`deletionWatch: could not edit message ${message.id}, dropping it from tracking:`, err.message);
@@ -492,7 +511,7 @@ async function checkForNewCandidates(client) {
             if (wantsAllDeleted) {
                 try {
                     await resolved.target.send({
-                        content: "All pages have been deleted. Whew!",
+                        content: ALL_DELETED_MESSAGE,
                         allowedMentions: { parse: [] },
                     });
                 } catch (err) {
@@ -582,4 +601,5 @@ module.exports = {
     ensureOpen,
     buildStaleReminderMessages,
     strikeDeletedCandidates,
+    buildRemainingSummary,
 };

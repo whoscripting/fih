@@ -135,7 +135,7 @@ If the check announces new candidates and some members from the previous check a
 Once everything is gone — the category was non-empty at the previous check and is empty now — a plain message is sent instead:
 
 ```
-All pages have been deleted. Whew!
+all files have been deleted. congrats!
 ```
 
 After every check, candidates that disappeared from the category (deleted or removed) are struck through in the previously sent messages by editing them in place — the line (or individual link in the stale reminder) is wrapped in `||~~…~~||`, keeping the `*` bullet outside:
@@ -144,6 +144,14 @@ After every check, candidates that disappeared from the category (deleted or rem
 * ||~~**[Icon lighter2.png](<https://doorsgame.wiki/wiki/File:Icon_lighter2.png>)** [(delete)](<https://doorsgame.wiki/wiki/File:Icon_lighter2.png?action=delete>) — Duplicate file.~~||
 * **[Night Vision Scanner 3000](<https://doorsgame.wiki/wiki/Night_Vision_Scanner_3000>)** [(delete)](<https://doorsgame.wiki/wiki/Night_Vision_Scanner_3000?action=delete>)
 ```
+
+If striking a message would push its edited content over Discord's 2000 character limit, the message is instead overwritten with a summary of the category:
+
+```
+N files are remaining [candidates for deletion](<https://doorsgame.wiki/wiki/Category:Candidates_for_deletion>)
+```
+
+where `N` is the number of files currently in the category. All lines of that message are removed by the overwrite.
 
 Notes:
 
