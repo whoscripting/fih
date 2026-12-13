@@ -36,6 +36,7 @@ const COMMAND_NAME = "upload";
 const UPLOAD_MODAL_PREFIX = "upload:modal:";
 const MODIFICATIONS_MODAL_PREFIX = "upload:modsmodal:";
 const RENAME_MODAL_PREFIX = "upload:renamemodal:";
+const CATEGORIES_MODAL_PREFIX = "upload:catmodal:";
 
 const WIKI_OPTION_DESCRIPTION = "Choose the wiki to upload the files to.";
 const LICENSE_DESCRIPTION = "By default, it will use the unknown license template.";
@@ -132,6 +133,11 @@ async function handleUploadInteraction(interaction) {
 
     if (interaction.isModalSubmit() && interaction.customId.startsWith(RENAME_MODAL_PREFIX)) {
         await handleRenameModal(interaction);
+        return true;
+    }
+
+    if (interaction.isModalSubmit() && interaction.customId.startsWith(CATEGORIES_MODAL_PREFIX)) {
+        await handleCategoriesModal(interaction);
         return true;
     }
 
@@ -372,6 +378,7 @@ async function handleUploadModal(interaction) {
             targetWikiKeys,
             license,
             description,
+            categories: [],
             modifications: [],
             files,
             editComment: `Requested by @${interaction.user.username} (${interaction.user.id})`,
@@ -461,12 +468,16 @@ async function refreshPendingFileState(pending) {
 
     const fileExists = pending.targetWikiKeys.some(key => Object.keys(existingFileInfo[key] || {}).length > 0);
 
-    // When overwriting an existing file, keep its category lines.
+    // When overwriting an existing file, keep its category lines and add the
+    // categories the requester asked for.
     const wikitextByWiki = {};
     for (const targetWikiKey of pending.targetWikiKeys) {
         const categories = new Set();
         for (const content of Object.values(existingFileInfo[targetWikiKey] || {})) {
             for (const category of extractCategories(content)) categories.add(category);
+        }
+        for (const category of pending.categories || []) {
+            categories.add(`[[Category:${category}]]`);
         }
         wikitextByWiki[targetWikiKey] = buildFileWikitext(
             { username: pending.username, id: pending.userId },
@@ -545,7 +556,7 @@ async function handleModsSelect(interaction) {
     }
 }
 
-// -------------------- RENAME --------------------
+// RENAME
 
 function buildRenameModal(pending) {
     const nameInput = new TextInputBuilder()
@@ -626,7 +637,84 @@ function renameFiles(files, raw) {
     }));
 }
 
-// -------------------- APPROVAL BUTTONS --------------------
+// CATEGORIES
+
+function buildCategoriesModal(pending) {
+    const categoriesInput = new TextInputBuilder()
+        .setCustomId("upload:categories")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setMaxLength(1000)
+        .setPlaceholder("A, B, C")
+        .setValue((pending.categories || []).join(", "));
+
+    return new ModalBuilder()
+        .setCustomId(`${CATEGORIES_MODAL_PREFIX}${pending.id}`)
+        .setTitle("Add categories")
+        .addLabelComponents(
+            new LabelBuilder()
+                .setLabel("Categories")
+                .setDescription("Comma-separated, e.g. A, B, C → [[Category:A]] [[Category:B]] [[Category:C]]")
+                .setTextInputComponent(categoriesInput)
+        );
+}
+
+async function handleCategoriesModal(interaction) {
+    const pendingId = interaction.customId.slice(CATEGORIES_MODAL_PREFIX.length);
+    const pending = pendingUploads.get(pendingId);
+
+    if (!pending) {
+        return interaction.reply({
+            content: "This upload request has expired. Run /upload again.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    if (!canManagePending(interaction, pending)) {
+        return interaction.reply({
+            content: "Only the user who requested this upload can change its categories.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    const raw = interaction.fields.getTextInputValue("upload:categories") || "";
+    pending.categories = parseCategories(raw);
+
+    await interaction.deferUpdate().catch(() => {});
+
+    try {
+        const extra = await refreshPendingFileState(pending);
+        await interaction.editReply(await buildApprovalPayload(pending, extra));
+    } catch (err) {
+        console.error("Failed to refresh the preview after changing categories:", err);
+        await interaction.editReply(buildNoticePayload("Saved the categories, but could not refresh the preview. You can still approve the upload.")).catch(() => {});
+    }
+}
+
+/**
+ * Parses "A, B, C" into ["A", "B", "C"]. Accepts values pasted as
+ * "[[Category:A]]" too, and removes duplicates case-insensitively.
+ */
+function parseCategories(raw) {
+    const seen = new Set();
+    const categories = [];
+    for (const part of String(raw || "").split(",")) {
+        const name = part
+            .trim()
+            .replace(/^\[\[?\s*/i, "")
+            .replace(/^category\s*:\s*/i, "")
+            .replace(/\]\]?$/, "")
+            .trim();
+        if (!name) continue;
+        const key = name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        categories.push(name);
+    }
+    return categories;
+}
+
+// APPROVAL BUTTONS
 
 async function handleUploadButton(interaction) {
     if (interaction.guildId !== UPLOAD?.guildId) {
@@ -673,6 +761,19 @@ async function handleUploadButton(interaction) {
             console.error("Failed to open rename modal:", err);
             await interaction.reply({
                 content: "Could not open the rename form. Please try again.",
+                flags: MessageFlags.Ephemeral
+            }).catch(() => {});
+        }
+        return;
+    }
+
+    if (action === "categories") {
+        try {
+            await interaction.showModal(buildCategoriesModal(pending));
+        } catch (err) {
+            console.error("Failed to open categories modal:", err);
+            await interaction.reply({
+                content: "Could not open the categories form. Please try again.",
                 flags: MessageFlags.Ephemeral
             }).catch(() => {});
         }
@@ -766,12 +867,17 @@ async function buildApprovalPayload(pending, extra = {}) {
         ? truncateText(pending.description, 1000)
         : "_None_";
 
+    const categories = pending.categories && pending.categories.length > 0
+        ? pending.categories.join(", ")
+        : "None";
+
     const lines = [
         "## Upload preview",
         "**Files:**",
         ...fileLines,
         "",
         `**License:** ${pending.license}`,
+        `**Categories:** ${categories}`,
         `**Other modifications:** ${modifications}`,
         "",
         "**Summary:**",
@@ -843,6 +949,10 @@ async function buildApprovalPayload(pending, extra = {}) {
         new ButtonBuilder()
             .setCustomId(`upload:rename:${pending.id}`)
             .setLabel("Rename file")
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+            .setCustomId(`upload:categories:${pending.id}`)
+            .setLabel("Add categories")
             .setStyle(ButtonStyle.Secondary),
         new ButtonBuilder()
             .setCustomId(`upload:approve:${pending.id}`)
