@@ -179,10 +179,6 @@ async function handleUploadCommand(interaction) {
 
     const loadingMessage = await sendLoadingMessage(interaction);
 
-    // Give Discord a moment to render the plain "loading!" message before the
-    // modal opens on top of it. The interaction must be answered within 3s.
-    if (loadingMessage) await delay(800);
-
     try {
         await interaction.showModal(buildUploadModal(loadingMessage?.id));
     } catch (err) {
@@ -201,13 +197,14 @@ async function handleUploadCommand(interaction) {
 }
 
 /**
- * Sends the public "loading!" message and remembers it by id so the upload
- * preview can edit it once the upload finishes.
+ * Sends the public "is uploading" message and remembers it by id so the
+ * upload preview can edit it once the upload finishes.
  */
 async function sendLoadingMessage(interaction) {
+    const files = commandProvidedFilename ? [{ filename: commandProvidedFilename }] : [];
     try {
         const message = await interaction.channel?.send({
-            content: "loading!",
+            content: formatUploadingContent(interaction.user.username, files),
             allowedMentions: { parse: [], repliedUser: false }
         });
         if (message) loadingMessages.set(message.id, message);
@@ -216,6 +213,14 @@ async function sendLoadingMessage(interaction) {
         console.warn("Could not send the loading message:", err.message);
         return null;
     }
+}
+
+/**
+ * Builds "@user is uploading `file.png`, ..." without any mention syntax.
+ */
+function formatUploadingContent(username, files, verb = "is uploading") {
+    const names = (files || []).map(file => `\`${file.filename}\``).join(", ");
+    return truncateText(`@${username} ${verb}${names ? ` ${names}` : "..."}`, 2000);
 }
 
 function buildUploadModal(loadingMessageId) {
@@ -336,6 +341,13 @@ async function handleUploadModal(interaction) {
         }
 
         files = dedupeFilenames(files);
+
+        // Now that the file names are known, show them on the public message.
+        await loadingMessage?.edit({
+            content: formatUploadingContent(interaction.user.username, files),
+            allowedMentions: { parse: [], repliedUser: false }
+        }).catch(() => {});
+
         const targetWikiKeys = getTargetWikiKeys(wikiKey);
         const missingCredentials = targetWikiKeys.filter(key => {
             const credentials = getCredentials(key);
@@ -688,9 +700,9 @@ async function handleUploadButton(interaction) {
             `Uploading ${pending.files.length} file${pending.files.length === 1 ? "" : "s"} to ${pending.targetWikiKeys.length} wiki${pending.targetWikiKeys.length === 1 ? "" : "s"}...`
         )).catch(() => {});
 
-        // Show progress on the public message too.
+        // Show progress on the public message too (also picks up renames).
         await pending.loadingMessage?.edit({
-            content: "uploading...",
+            content: formatUploadingContent(pending.username, pending.files),
             allowedMentions: { parse: [], repliedUser: false }
         }).catch(() => {});
 
