@@ -128,6 +128,11 @@ async function handleUploadInteraction(interaction) {
         return true;
     }
 
+    if (interaction.isStringSelectMenu() && interaction.customId.startsWith("upload:mods:")) {
+        await handleModsSelect(interaction);
+        return true;
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith("upload:")) {
         await handleUploadButton(interaction);
         return true;
@@ -308,13 +313,28 @@ async function handleUploadModal(interaction) {
             );
         }
 
-        // Check if file already exists on target wiki(s)
+        // Check if any of the files already exist on the target wiki(s).
         const existingFileInfo = {};
-        for (const wikiKey of targetWikiKeys) {
-            const filename = customFilename || files[0].filename;
-            existingFileInfo[wikiKey] = await fileExistsOnWiki(wikiKey, filename);
+        for (const targetWikiKey of targetWikiKeys) {
+            existingFileInfo[targetWikiKey] = {};
+            for (const file of files) {
+                const existing = await getExistingFilePage(targetWikiKey, file.filename);
+                if (existing.exists) {
+                    existingFileInfo[targetWikiKey][file.filename] = existing.content;
+                }
+            }
         }
-        const fileExists = targetWikiKeys.some(key => existingFileInfo[key]);
+        const fileExists = targetWikiKeys.some(key => Object.keys(existingFileInfo[key] || {}).length > 0);
+
+        // When overwriting an existing file, keep its category lines.
+        const wikitextByWiki = {};
+        for (const targetWikiKey of targetWikiKeys) {
+            const categories = new Set();
+            for (const content of Object.values(existingFileInfo[targetWikiKey] || {})) {
+                for (const category of extractCategories(content)) categories.add(category);
+            }
+            wikitextByWiki[targetWikiKey] = buildFileWikitext(interaction.user, description, license, [...categories]);
+        }
 
         const pending = {
             id: crypto.randomUUID(),
@@ -328,6 +348,7 @@ async function handleUploadModal(interaction) {
             files,
             editComment: `Requested by <@${interaction.user.username}> (${interaction.user.id})`,
             wikitext: buildFileWikitext(interaction.user, description, license),
+            wikitextByWiki,
             createdAt: Date.now(),
             processing: false,
             timer: null,
@@ -337,7 +358,7 @@ async function handleUploadModal(interaction) {
 
         storePending(pending);
 
-        await interaction.editReply(buildApprovalPayload(pending, { fileExists, existingFileInfo }));
+        await interaction.editReply(await buildApprovalPayload(pending, { fileExists, existingFileInfo }));
     } catch (err) {
         console.error("Error preparing /upload:", err);
         const message = err instanceof UploadError
@@ -351,26 +372,42 @@ async function handleUploadModal(interaction) {
     }
 }
 
-async function fileExistsOnWiki(wikiKey, filename) {
+async function getExistingFilePage(wikiKey, filename) {
     const wikiConfig = WIKIS[wikiKey];
-    if (!wikiConfig) return false;
-
-    const jar = new CookieJar();
+    if (!wikiConfig) return { exists: false, content: "" };
 
     try {
+        const session = await getWikiSession(wikiKey, wikiConfig);
+        const title = /^file:/i.test(filename) ? filename : `File:${filename}`;
         const data = await apiGet(wikiConfig.apiEndpoint, {
             action: "query",
-            meta: "fileinfo",
-            filenames: filename
-        }, jar);
+            titles: title,
+            prop: "revisions",
+            rvprop: "content",
+            rvslots: "main",
+            redirects: 1
+        }, session.jar);
 
-        if (data.query?.fileinfo) {
-            return true;
+        const pages = data.query?.pages || {};
+        for (const page of Object.values(pages)) {
+            if (page.missing !== undefined) return { exists: false, content: "" };
+            const content = page.revisions?.[0]?.slots?.main?.["*"] ?? page.revisions?.[0]?.["*"] ?? "";
+            return { exists: true, content };
         }
-        return false;
+        return { exists: false, content: "" };
     } catch (err) {
-        return false;
+        console.warn(`Could not check whether ${filename} exists on ${wikiConfig.name}:`, err.message);
+        return { exists: false, content: "" };
     }
+}
+
+function extractCategories(content) {
+    const categories = new Set();
+    for (const line of String(content || "").split(/\r?\n/)) {
+        const match = line.match(/^\s*\[\[Category:[^\]]*\]\]\s*$/i);
+        if (match) categories.add(match[0].trim());
+    }
+    return [...categories];
 }
 
 async function handleModificationsModal(interaction) {
@@ -395,13 +432,44 @@ async function handleModificationsModal(interaction) {
     pending.modifications = values.filter(value => MODIFICATION_VALUES.has(value));
 
     try {
-        await interaction.update(buildApprovalPayload(pending, { fileExists: pending.fileExists, existingFileInfo: pending.existingFileInfo }));
+        await interaction.update(await buildApprovalPayload(pending, { fileExists: pending.fileExists, existingFileInfo: pending.existingFileInfo }));
     } catch (err) {
         console.error("Failed to refresh upload preview after modifications:", err);
         await interaction.reply({
             content: "Saved your image modifications, but could not refresh the preview. You can still approve the upload.",
             flags: MessageFlags.Ephemeral
         }).catch(() => {});
+    }
+}
+
+async function handleModsSelect(interaction) {
+    const pendingId = interaction.customId.split(":")[2];
+    const pending = pendingUploads.get(pendingId);
+
+    if (!pending) {
+        return interaction.reply({
+            content: "This upload request has expired. Run /upload again.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    if (!canManagePending(interaction, pending)) {
+        return interaction.reply({
+            content: "Only the user who requested this upload can change its options.",
+            flags: MessageFlags.Ephemeral
+        }).catch(() => {});
+    }
+
+    pending.modifications = (interaction.values || []).filter(value => MODIFICATION_VALUES.has(value));
+
+    try {
+        await interaction.update(await buildApprovalPayload(
+            pending,
+            { fileExists: pending.fileExists, existingFileInfo: pending.existingFileInfo },
+            { attachPreview: true }
+        ));
+    } catch (err) {
+        console.error("Failed to refresh upload preview after modifications:", err);
     }
 }
 
@@ -447,11 +515,7 @@ async function handleUploadButton(interaction) {
 
     if (action === "deny") {
         clearPending(pendingId);
-        return interaction.update({
-            content: "Upload cancelled.",
-            components: [],
-            allowedMentions: { parse: [], repliedUser: false }
-        }).catch(() => {});
+        return interaction.update(buildNoticePayload("Upload cancelled.")).catch(() => {});
     }
 
     if (action === "approve") {
@@ -466,22 +530,16 @@ async function handleUploadButton(interaction) {
         clearPending(pendingId);
 
         await interaction.deferUpdate().catch(() => {});
-        await interaction.editReply({
-            content: `Uploading ${pending.files.length} file${pending.files.length === 1 ? "" : "s"} to ${pending.targetWikiKeys.length} wiki${pending.targetWikiKeys.length === 1 ? "" : "s"}...`,
-            components: [],
-            allowedMentions: { parse: [], repliedUser: false }
-        }).catch(() => {});
+        await interaction.editReply(buildNoticePayload(
+            `Uploading ${pending.files.length} file${pending.files.length === 1 ? "" : "s"} to ${pending.targetWikiKeys.length} wiki${pending.targetWikiKeys.length === 1 ? "" : "s"}...`
+        )).catch(() => {});
 
         try {
             const results = await processAndUpload(pending);
             await sendUploadResults(interaction, pending, results);
         } catch (err) {
             console.error("Unexpected error while uploading:", err);
-            await interaction.editReply({
-                content: "An unexpected error occurred while uploading. Check the bot logs for details.",
-                components: [],
-                allowedMentions: { parse: [], repliedUser: false }
-            }).catch(() => {});
+            await interaction.editReply(buildNoticePayload("An unexpected error occurred while uploading. Check the bot logs for details.")).catch(() => {});
         }
         return;
     }
@@ -516,9 +574,8 @@ function buildModificationsModal(pending) {
         );
 }
 
-function buildApprovalPayload(pending, extra = {}) {
+async function buildApprovalPayload(pending, extra = {}, options = {}) {
     const { fileExists = false, existingFileInfo = {} } = extra;
-
     const fileLines = pending.files.map((file, index) => {
         const kind = isImageFile(file) ? "" : " (non-image)";
         return `${index + 1}. \`${file.filename}\` — ${formatBytes(file.buffer.length)}${kind}`;
@@ -541,9 +598,14 @@ function buildApprovalPayload(pending, extra = {}) {
         `**Other modifications:** ${modifications}`,
         "",
         "**Summary:**",
-        description,
-        "-# Use **Image modifications** to change optional edits, then press **Approve upload**."
+        description
     ];
+
+    if (fileExists) {
+        lines.push("-# ⚠️ A file with this name already exists on this wiki. Its description will be overridden and its categories kept.");
+    }
+
+    lines.push("-# Use **Image modifications** to change optional edits, then press **Approve upload**.");
 
     // Build a Components v2 container: text display, media gallery, and action row.
     const container = new ContainerBuilder();
@@ -552,17 +614,24 @@ function buildApprovalPayload(pending, extra = {}) {
     const textDisplay = new TextDisplayBuilder().setContent(textContent);
     container.addTextDisplayComponents(textDisplay);
 
-    const previewFiles = pending.files.filter(file => isImageFile(file) && file.url);
-    if (previewFiles.length > 0) {
+    // Preview the files, with the selected modifications applied when possible.
+    let galleryUrls = pending.files.filter(file => isImageFile(file) && file.url).map(file => file.url);
+    let previewFiles = [];
+    if (options.attachPreview) {
+        const preview = await buildPreviewAttachments(pending);
+        previewFiles = preview.files;
+        if (preview.urls.length > 0) galleryUrls = preview.urls;
+    }
+    if (galleryUrls.length > 0) {
         const mediaGallery = new MediaGalleryBuilder();
-        for (const file of previewFiles) {
-            mediaGallery.addItems(new MediaGalleryItemBuilder().setURL(file.url));
+        for (const url of galleryUrls) {
+            mediaGallery.addItems(new MediaGalleryItemBuilder().setURL(url));
         }
         container.addMediaGalleryComponents(mediaGallery);
     }
 
     const modsSelect = new StringSelectMenuBuilder()
-        .setCustomId("upload:mods")
+        .setCustomId(`upload:mods:${pending.id}`)
         .setPlaceholder("Image modifications")
         .setMinValues(0)
         .setMaxValues(MODIFICATIONS.length)
@@ -573,8 +642,9 @@ function buildApprovalPayload(pending, extra = {}) {
             default: pending.modifications.includes(option.value)
         })));
 
-    const row = new ActionRowBuilder().addComponents(
-        modsSelect,
+    container.addActionRowComponents(new ActionRowBuilder().addComponents(modsSelect));
+
+    const buttonsRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId(`upload:approve:${pending.id}`)
             .setLabel("Approve upload")
@@ -584,18 +654,43 @@ function buildApprovalPayload(pending, extra = {}) {
             .setLabel("Cancel")
             .setStyle(ButtonStyle.Danger)
     );
-    container.addActionRowComponents(row);
+    container.addActionRowComponents(buttonsRow);
 
-    return {
+    const payload = {
         components: [container],
         flags: MessageFlags.IsComponentsV2,
         allowedMentions: { parse: [], repliedUser: false }
     };
+    if (previewFiles.length > 0) {
+        payload.files = previewFiles;
+        payload.attachments = [];
+    }
+    return payload;
+}
+
+async function buildPreviewAttachments(pending) {
+    const files = [];
+    const urls = [];
+    if (!sharp || pending.modifications.length === 0) return { files, urls };
+
+    for (const file of pending.files) {
+        if (!isImageFile(file)) continue;
+        try {
+            const output = await applyModifications(file, pending.modifications);
+            const extension = path.extname(output.filename).toLowerCase() || ".png";
+            const name = `preview-${Date.now()}-${files.length + 1}${extension}`;
+            files.push({ attachment: output.buffer, name });
+            urls.push(`attachment://${name}`);
+        } catch (err) {
+            console.warn("Could not build a modification preview:", err.message);
+        }
+    }
+    return { files, urls };
 }
 
 // WIKITEXT
 
-function buildFileWikitext(user, description, license) {
+function buildFileWikitext(user, description, license, categories = []) {
     const requestedBy = `<@${user.username}> (${user.id})`;
     const notice = `This file was uploaded by <code>${requestedBy}</code> from the [https://dsc.gg/doorswiki Official DOORS Wiki Discord server]. If this file violates our [https://doorsgame.wiki/m/DAn Rules], please join the server and report it to us, or mark for deletion via {{T|Delete}}`;
     const summaryLines = ["== Summary ==", notice];
@@ -604,7 +699,9 @@ function buildFileWikitext(user, description, license) {
         summaryLines.push("", description);
     }
 
-    return `${summaryLines.join("\n")}\n\n== Licensing ==\n{{License|${license}}}`;
+    const wikitext = `${summaryLines.join("\n")}\n\n== Licensing ==\n{{License|${license}}}`;
+    if (categories.length === 0) return wikitext;
+    return `${wikitext}\n\n${categories.join("\n")}`;
 }
 
 // FILE PREPARATION
@@ -908,14 +1005,14 @@ async function getWikiSession(wikiKey, wikiConfig, force = false) {
     return session;
 }
 
-async function performUpload(session, wikiConfig, file, pending) {
+async function performUpload(session, wikiConfig, wikiKey, file, pending) {
     const { FormData: FetchFormData, Blob: FetchBlob } = await getFormDataClasses();
     const form = new FetchFormData();
     form.append("action", "upload");
     form.append("format", "json");
     form.append("filename", file.filename);
     form.append("comment", pending.editComment);
-    form.append("text", pending.wikitext);
+    form.append("text", pending.wikitextByWiki?.[wikiKey] || pending.wikitext);
     form.append("token", session.csrfToken);
     form.append("ignorewarnings", "1");
     form.append("watchlist", "nochange");
@@ -952,14 +1049,14 @@ async function performUpload(session, wikiConfig, file, pending) {
 async function uploadFileToWiki(wikiKey, wikiConfig, file, pending) {
     let session = await getWikiSession(wikiKey, wikiConfig);
     try {
-        return await performUpload(session, wikiConfig, file, pending);
+        return await performUpload(session, wikiConfig, wikiKey, file, pending);
     } catch (err) {
         if (err.code !== "badtoken" && !/badtoken|notoken/i.test(String(err.message))) {
             throw err;
         }
         sessionCache.delete(wikiKey);
         session = await getWikiSession(wikiKey, wikiConfig, true);
-        return performUpload(session, wikiConfig, file, pending);
+        return performUpload(session, wikiConfig, wikiKey, file, pending);
     }
 }
 
@@ -1111,12 +1208,14 @@ async function sendUploadResults(interaction, pending, results) {
         containers.push(buildFileContainer(url, mime, title, wikiConfig));
     }
 
-    // Send a non-ephemeral message in the channel the user is on.
+    // Send a non-ephemeral message in the channel the user is on. Components v2
+    // messages cannot use `content`, so the header is a Text Display inside a
+    // container, followed by one container per uploaded file.
     const wikiNames = pending.targetWikiKeys.map(k => WIKIS[k]?.name || k).join(", ");
-    const content = `uploaded to the ${wikiNames}!`;
+    const header = new ContainerBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`uploaded to the ${wikiNames}!`));
     const message = await interaction.channel?.send({
-        content,
-        components: containers,
+        components: [header, ...containers],
         flags: MessageFlags.IsComponentsV2,
         allowedMentions: { parse: [], repliedUser: false }
     }).catch(() => null);
@@ -1143,11 +1242,7 @@ async function sendUploadResults(interaction, pending, results) {
             }
         }
         const chunks = chunkLines(lines, 1900);
-        await interaction.editReply({
-            content: chunks[0],
-            components: [],
-            allowedMentions: { parse: [], repliedUser: false }
-        }).catch(() => {});
+        await interaction.editReply(buildNoticePayload(chunks[0])).catch(() => {});
         for (const chunk of chunks.slice(1)) {
             await interaction.followUp({
                 content: chunk,
@@ -1156,6 +1251,16 @@ async function sendUploadResults(interaction, pending, results) {
             }).catch(() => {});
         }
     }
+}
+
+function buildNoticePayload(text) {
+    const container = new ContainerBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(text));
+    return {
+        components: [container],
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: { parse: [], repliedUser: false }
+    };
 }
 
 // PENDING REQUESTS
