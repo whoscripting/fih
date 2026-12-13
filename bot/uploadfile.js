@@ -75,9 +75,9 @@ const uploadCommand = {
     options: [
         {
             name: 'name',
-            description: "Optional file name. If omitted, auto-generated. Do not include 'File:'.",
+            description: "Required. Use '-' to let the bot auto-generate the file name.",
             type: 3,
-            required: false
+            required: true
         }
     ]
 };
@@ -151,7 +151,12 @@ async function handleUploadCommand(interaction) {
     const nameOption = interaction.options.data.some(option => option.name === "name")
         ? interaction.options.getString("name")
         : null;
-    if (nameOption) commandProvidedFilename = nameOption;
+    if (nameOption) {
+        const trimmed = nameOption.trim();
+        if (trimmed !== "-") {
+            commandProvidedFilename = trimmed;
+        }
+    }
 
     try {
         await interaction.showModal(buildUploadModal());
