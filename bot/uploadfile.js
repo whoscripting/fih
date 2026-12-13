@@ -23,6 +23,8 @@ const {
     TextInputStyle
 } = require("discord.js");
 
+const { buildFileContainer } = require("../functions/file.js");
+
 let sharp = null;
 try { sharp = require("sharp"); } catch (err) { console.warn("uploadfile: sharp not installed."); }
 
@@ -164,13 +166,6 @@ function buildUploadModal() {
             description: key === "en" ? "Relayed to all international DOORS wikis" : "Upload only to this wiki"
         })));
 
-    const filenameInput = new TextInputBuilder()
-        .setCustomId("upload:filename")
-        .setStyle(TextInputStyle.Short)
-        .setRequired(false)
-        .setMaxLength(240)
-        .setPlaceholder("optional filename (auto-generated if omitted)");
-
     const fileUpload = new FileUploadBuilder()
         .setCustomId("upload:files")
         .setMinValues(0)
@@ -206,10 +201,6 @@ function buildUploadModal() {
                 .setLabel("Which wiki do you want to upload to?")
                 .setDescription(WIKI_OPTION_DESCRIPTION)
                 .setStringSelectMenuComponent(wikiSelect),
-            new LabelBuilder()
-                .setLabel("File name")
-                .setDescription("Optional custom filename for the upload. Auto-generated if omitted.")
-                .setTextInputComponent(filenameInput),
             new LabelBuilder()
                 .setLabel("Upload your file here")
                 .setDescription("Up to 10 files. Images, audio, video, and documents are supported.")
@@ -248,7 +239,6 @@ async function handleUploadModal(interaction) {
 
         const uploadedFiles = interaction.fields.getUploadedFiles("upload:files") || new Map();
         const imageUrl = (interaction.fields.getTextInputValue("upload:url") || "").trim();
-        const customFilename = (interaction.fields.getTextInputValue("upload:filename") || "").trim() || null;
 
         if (uploadedFiles.size === 0 && !imageUrl) {
             throw new UploadError("Upload a file or provide an image URL.");
@@ -265,10 +255,10 @@ async function handleUploadModal(interaction) {
         let files = [];
         if (uploadedFiles.size > 0) {
             for (const attachment of uploadedFiles.values()) {
-                files.push(await downloadAttachment(attachment, customFilename));
+                files.push(await downloadAttachment(attachment));
             }
         } else {
-            files.push(await downloadUrl(imageUrl, customFilename));
+            files.push(await downloadUrl(imageUrl));
         }
 
         const totalBytes = files.reduce((sum, file) => sum + file.buffer.length, 0);
@@ -293,7 +283,7 @@ async function handleUploadModal(interaction) {
         // Check if file already exists on target wiki(s)
         const existingFileInfo = {};
         for (const wikiKey of targetWikiKeys) {
-            const filename = customFilename || files[0].filename;
+            const filename = files[0].filename;
             existingFileInfo[wikiKey] = await fileExistsOnWiki(wikiKey, filename);
         }
         const fileExists = targetWikiKeys.some(key => existingFileInfo[key]);
@@ -574,7 +564,7 @@ function buildFileWikitext(user, description, license) {
 
 // FILE PREPARATION
 
-async function downloadAttachment(attachment, customFilename) {
+async function downloadAttachment(attachment) {
     if (!attachment?.url) {
         throw new UploadError("Discord did not provide a download URL for one of the uploaded files.");
     }
@@ -586,7 +576,7 @@ async function downloadAttachment(attachment, customFilename) {
 
     const buffer = await downloadToBuffer(attachment.url, MAX_FILE_BYTES, attachment.name || "file");
     const mime = normalizeMime(attachment.contentType) || inferMimeFromFilename(attachment.name);
-    const effectiveFilename = customFilename || (attachment.name || filenameFromUrl(attachment.url));
+    const effectiveFilename = attachment.name || filenameFromUrl(attachment.url);
 
     return {
         filename: sanitizeFilename(effectiveFilename, mime),
@@ -596,7 +586,7 @@ async function downloadAttachment(attachment, customFilename) {
     };
 }
 
-async function downloadUrl(rawUrl, customFilename) {
+async function downloadUrl(rawUrl) {
     let url;
     try {
         url = new URL(rawUrl);
@@ -622,7 +612,7 @@ async function downloadUrl(rawUrl, customFilename) {
     }
 
     const mime = normalizeMime(res.headers.get("content-type")) || inferMimeFromFilename(url.pathname);
-    const effectiveFilename = customFilename || filenameFromUrl(url.toString(), res.headers.get("content-disposition"));
+    const effectiveFilename = filenameFromUrl(url.toString(), res.headers.get("content-disposition"));
 
     const buffer = await readResponseBuffer(res, MAX_FILE_BYTES, url.pathname);
 
@@ -935,6 +925,23 @@ function getFilePageUrl(wikiConfig, filename) {
     return `${wikiConfig.articlePath}${encoded}`;
 }
 
+async function getWikiFileUrl(wikiKey, filename) {
+    const wikiConfig = WIKIS[wikiKey];
+    if (!wikiConfig) throw new UploadError(`Unknown wiki: ${wikiKey}`);
+    const session = await getWikiSession(wikiKey, wikiConfig);
+    const data = await apiGet(wikiConfig.apiEndpoint, {
+        action: "query",
+        titles: `File:${filename}`,
+        prop: "imageinfo",
+        iiprop: "url"
+    }, session.jar);
+    const page = data.query?.pages?.[0];
+    if (!page || !page.imageinfo || !page.imageinfo[0]?.url) {
+        throw new UploadError(`Could not resolve the URL for ${filename} on ${wikiKey}`);
+    }
+    return page.imageinfo[0].url;
+}
+
 // IMAGE MODIFICATIONS (sharp)
 
 async function applyModifications(file, modifications) {
@@ -1030,36 +1037,80 @@ async function processAndUpload(pending) {
 }
 
 async function sendUploadResults(interaction, pending, results) {
-    const lines = ["## Upload results"];
-    if (pending.modifications.length > 0) {
-        lines.push(`-# Applied: ${pending.modifications.map(v => MODIFICATION_LABELS.get(v) || v).join(", ")}`);
-    }
-    for (const wikiKey of pending.targetWikiKeys) {
-        const wikiConfig = WIKIS[wikiKey];
-        if (!wikiConfig) continue;
-        const wikiResults = results.filter(result => result.wikiKey === wikiKey);
-        const successCount = wikiResults.filter(result => result.ok).length;
-        lines.push("", `**${wikiConfig.name}** — ${successCount}/${wikiResults.length} uploaded`);
-        for (const result of wikiResults) {
-            if (result.ok) {
-                lines.push(`- ✅ [${result.filename}](${result.pageUrl})`);
-            } else {
-                lines.push(`- ❌ \`${result.file.filename}\` — ${result.error}`);
-            }
+    // Successful uploads, deduped by filename.
+    const okResults = results.filter(result => result.ok && result.filename && result.pageUrl);
+
+    // Resolve the on-wiki file URL for each uploaded file.
+    const fileUrls = new Map();
+    for (const result of okResults) {
+        const key = `${result.wikiKey}:${result.filename}`;
+        if (fileUrls.has(key)) continue;
+        try {
+            fileUrls.set(key, await getWikiFileUrl(result.wikiKey, result.filename));
+        } catch (err) {
+            console.warn(`Could not resolve file URL for ${result.filename} on ${result.wikiKey}:`, err.message);
         }
     }
-    const chunks = chunkLines(lines, 1900);
-    await interaction.editReply({
-        content: chunks[0],
-        components: [],
+
+    // Build a container per unique uploaded file, reusing functions/file.js.
+    const containers = [];
+    const seenFilenames = new Set();
+    for (const result of okResults) {
+        if (seenFilenames.has(result.filename)) continue;
+        seenFilenames.add(result.filename);
+        const url = fileUrls.get(`${result.wikiKey}:${result.filename}`);
+        if (!url) continue;
+        const mime = (result.file && result.file.mime) || "";
+        const wikiConfig = WIKIS[result.wikiKey];
+        if (!wikiConfig) continue;
+        const title = `File:${result.filename}`;
+        containers.push(buildFileContainer(url, mime, title, wikiConfig));
+    }
+
+    // Send a non-ephemeral message in the channel the user is on.
+    const wikiNames = pending.targetWikiKeys.map(k => WIKIS[k]?.name || k).join(", ");
+    const content = `uploaded to the ${wikiNames}!`;
+    const message = await interaction.channel?.send({
+        content,
+        components: containers,
+        flags: MessageFlags.IsComponentsV2,
         allowedMentions: { parse: [], repliedUser: false }
-    }).catch(() => {});
-    for (const chunk of chunks.slice(1)) {
-        await interaction.followUp({
-            content: chunk,
-            flags: MessageFlags.Ephemeral,
+    }).catch(() => null);
+
+    // If the channel message could not be sent, fall back to the ephemeral
+    // reply with the results summary.
+    if (!message) {
+        const lines = ["## Upload results"];
+        if (pending.modifications.length > 0) {
+            lines.push(`-# Applied: ${pending.modifications.map(v => MODIFICATION_LABELS.get(v) || v).join(", ")}`);
+        }
+        for (const wikiKey of pending.targetWikiKeys) {
+            const wikiConfig = WIKIS[wikiKey];
+            if (!wikiConfig) continue;
+            const wikiResults = results.filter(result => result.wikiKey === wikiKey);
+            const successCount = wikiResults.filter(result => result.ok).length;
+            lines.push("", `**${wikiConfig.name}** — ${successCount}/${wikiResults.length} uploaded`);
+            for (const result of wikiResults) {
+                if (result.ok) {
+                    lines.push(`- ✅ [${result.filename}](${result.pageUrl})`);
+                } else {
+                    lines.push(`- ❌ \`${result.file.filename}\` — ${result.error}`);
+                }
+            }
+        }
+        const chunks = chunkLines(lines, 1900);
+        await interaction.editReply({
+            content: chunks[0],
+            components: [],
             allowedMentions: { parse: [], repliedUser: false }
         }).catch(() => {});
+        for (const chunk of chunks.slice(1)) {
+            await interaction.followUp({
+                content: chunk,
+                flags: MessageFlags.Ephemeral,
+                allowedMentions: { parse: [], repliedUser: false }
+            }).catch(() => {});
+        }
     }
 }
 

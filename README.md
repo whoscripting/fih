@@ -190,9 +190,9 @@ Notes:
 
 ## File uploads
 
-`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). It opens a modal for the target wiki, files, optional direct URL, license, and summary. Because Discord allows at most five modal components, the optional image modifications are collected from a second checkbox-group modal opened from the approval preview.
+`/upload` is a guild-only command registered in the server configured by `UPLOAD.guildId` (`1018420500839530536` by default). It opens a modal for the target wiki, files, optional direct URL, license, and summary. File names are auto-generated from the uploaded files; do not include the `File:` prefix in a name. Because Discord allows at most five modal components, the optional image modifications are collected from a second checkbox-group modal opened from the approval preview.
 
-After the modal is submitted, the bot downloads the files into memory and shows an ephemeral preview. The requesting user must approve the preview before anything is uploaded.
+After the modal is submitted, the bot downloads the files into memory and shows an ephemeral preview. The requesting user must approve the preview before anything is uploaded. Once the upload finishes, a non-ephemeral message is sent in the current channel: `uploaded to the <wiki list>!` (e.g. `uploaded to the DOORS Wiki, Doors Wiki (International)`) followed by one container per uploaded file (built by the same code as `/parse file`), each with a button linking to that file page.
 
 Uploads use a MediaWiki bot account from the environment. In GitHub Actions, add these repository secrets so they are exposed as environment variables:
 
