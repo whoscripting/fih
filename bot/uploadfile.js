@@ -197,7 +197,7 @@ async function handleUploadCommand(interaction) {
 }
 
 /**
- * Sends the public "is uploading" message and remembers it by id so the
+ * Sends the public "is uploading a file" message and remembers it by id so the
  * upload preview can edit it once the upload finishes.
  */
 async function sendLoadingMessage(interaction) {
@@ -216,9 +216,9 @@ async function sendLoadingMessage(interaction) {
 }
 
 /**
- * Builds "@user is uploading `file.png`, ..." without any mention syntax.
+ * Builds "@user is uploading a file `file.png`, ..." without any mention syntax.
  */
-function formatUploadingContent(username, files, verb = "is uploading") {
+function formatUploadingContent(username, files, verb = "is uploading a file") {
     const names = (files || []).map(file => `\`${file.filename}\``).join(", ");
     return truncateText(`@${username} ${verb}${names ? ` ${names}` : "..."}`, 2000);
 }
@@ -1535,7 +1535,7 @@ async function sendUploadResults(interaction, pending, results) {
     // messages cannot use `content`, so the header is a top-level Text Display,
     // followed by one container per uploaded file.
     const wikiNames = pending.targetWikiKeys.map(k => WIKIS[k]?.name || k).join(", ");
-    const header = new TextDisplayBuilder().setContent(`@${pending.username} uploaded to the ${wikiNames}!`);
+    const header = new TextDisplayBuilder().setContent(`@${pending.username} uploaded a file to the ${wikiNames}!`);
     let message = null;
     if (pending.loadingMessage) {
         message = await pending.loadingMessage.edit({
