@@ -356,7 +356,7 @@ async function handleUploadModal(interaction) {
             description,
             modifications: [],
             files,
-            editComment: `Requested by <@${interaction.user.username}> (${interaction.user.id})`,
+            editComment: `Requested by @${interaction.user.username} (${interaction.user.id})`,
             wikitext: buildFileWikitext(interaction.user, description, license),
             wikitextByWiki: {},
             createdAt: Date.now(),
@@ -845,7 +845,7 @@ async function buildPreviewAttachments(pending) {
 // WIKITEXT
 
 function buildFileWikitext(user, description, license, categories = []) {
-    const requestedBy = `<@${user.username}> (${user.id})`;
+    const requestedBy = `@${user.username} (${user.id})`;
     const notice = `This file was uploaded by <code>${requestedBy}</code> from the [https://dsc.gg/doorswiki Official DOORS Wiki Discord server]. If this file violates our [https://doorsgame.wiki/m/DAn Rules], please join the server and report it to us, or mark for deletion via {{T|Delete}}`;
     const summaryLines = ["== Summary ==", notice];
 
@@ -1228,9 +1228,11 @@ async function getWikiFileUrl(wikiKey, filename) {
         action: "query",
         titles: `File:${filename}`,
         prop: "imageinfo",
-        iiprop: "url"
+        iiprop: "url",
+        redirects: 1
     }, session.jar);
-    const page = data.query?.pages?.[0];
+    // `query.pages` is an object keyed by page id, not an array.
+    const page = Object.values(data.query?.pages || {})[0];
     if (!page || !page.imageinfo || !page.imageinfo[0]?.url) {
         throw new UploadError(`Could not resolve the URL for ${filename} on ${wikiKey}`);
     }
@@ -1363,11 +1365,10 @@ async function sendUploadResults(interaction, pending, results) {
     }
 
     // Edit the public "loading!" message into the success message. Components v2
-    // messages cannot use `content`, so the header is a Text Display inside a
-    // container, followed by one container per uploaded file.
+    // messages cannot use `content`, so the header is a top-level Text Display,
+    // followed by one container per uploaded file.
     const wikiNames = pending.targetWikiKeys.map(k => WIKIS[k]?.name || k).join(", ");
-    const header = new ContainerBuilder()
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`uploaded to the ${wikiNames}!`));
+    const header = new TextDisplayBuilder().setContent(`uploaded to the ${wikiNames}!`);
     let message = null;
     if (pending.loadingMessage) {
         message = await pending.loadingMessage.edit({
