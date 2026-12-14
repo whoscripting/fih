@@ -70,6 +70,7 @@ const MODIFICATION_VALUES = new Set(MODIFICATIONS.map(o => o.value));
 const pendingUploads = new Map();
 const sessionCache = new Map();
 const loadingMessages = new Map();
+const titleBlacklistCache = new Map();
 let commandProvidedFilename = null;
 
 class UploadError extends Error {}
@@ -82,9 +83,9 @@ const uploadCommand = {
     options: [
         {
             name: 'name',
-            description: "Required. Use '-' to auto-generate. 'File:' prefix is optional and will be removed.",
+            description: "Use '-' to auto-generate. 'File:' prefix is optional and will be removed.",
             type: 3,
-            required: true
+            required: false
         }
     ]
 };
@@ -237,7 +238,8 @@ function buildUploadModal(loadingMessageId) {
         .addOptions(Object.entries(WIKIS).map(([key, wiki]) => ({
             label: wiki.name,
             value: key,
-            description: String(wiki.baseUrl || key).replace(/^https?:\/\//, "")
+            description: String(wiki.baseUrl || key).replace(/^https?:\/\//, ""),
+            default: wiki.default === true
         })));
 
     const fileUpload = new FileUploadBuilder()
@@ -491,6 +493,19 @@ async function refreshPendingFileState(pending) {
     pending.fileExists = fileExists;
     pending.wikitextByWiki = wikitextByWiki;
 
+    // Check each file name against MediaWiki:Titleblacklist on every target
+    // wiki. A blocked name disables "Approve upload" in the preview.
+    const blacklistedFiles = new Set();
+    for (const targetWikiKey of pending.targetWikiKeys) {
+        for (const file of pending.files) {
+            const title = /^file:/i.test(file.filename) ? file.filename : `File:${file.filename}`;
+            if (await isTitleBlacklisted(targetWikiKey, title)) {
+                blacklistedFiles.add(file.filename);
+            }
+        }
+    }
+    pending.blacklistedFiles = blacklistedFiles;
+
     return { fileExists, existingFileInfo };
 }
 
@@ -559,9 +574,10 @@ async function handleModsSelect(interaction) {
 // RENAME
 
 function buildRenameModal(pending) {
+    const isSingleFile = pending.files.length === 1;
     const nameInput = new TextInputBuilder()
         .setCustomId("upload:rename")
-        .setStyle(TextInputStyle.Paragraph)
+        .setStyle(isSingleFile ? TextInputStyle.Short : TextInputStyle.Paragraph)
         .setRequired(true)
         .setMaxLength(4000)
         .setValue(pending.files.map(file => file.filename).join("\n"));
@@ -572,7 +588,9 @@ function buildRenameModal(pending) {
         .addLabelComponents(
             new LabelBuilder()
                 .setLabel("File name")
-                .setDescription("One file name per line. 'File:' is optional; the extension is kept if omitted.")
+                .setDescription(isSingleFile
+                    ? "'File:' is optional; the extension is kept if omitted."
+                    : "One file name per line. 'File:' is optional; the extension is kept if omitted.")
                 .setTextInputComponent(nameInput)
         );
 }
@@ -794,6 +812,13 @@ async function handleUploadButton(interaction) {
             }).catch(() => {});
         }
 
+        if (pending.blacklistedFiles?.size > 0) {
+            return interaction.reply({
+                content: "One or more file names are blocked by MediaWiki:Titleblacklist. Rename them first, then approve.",
+                flags: MessageFlags.Ephemeral
+            }).catch(() => {});
+        }
+
         pending.processing = true;
         clearPending(pendingId);
 
@@ -888,6 +913,11 @@ async function buildApprovalPayload(pending, extra = {}) {
         lines.push("-# ⚠️ A file with this name already exists on this wiki. Its description will be overridden and its categories kept.");
     }
 
+    const isBlocked = Boolean(pending.blacklistedFiles?.size);
+    if (isBlocked) {
+        lines.push("-# ⛔ One or more file names are blocked by MediaWiki:Titleblacklist. Rename them before approving.");
+    }
+
     // Only offer modifications when at least one file can actually be edited
     // (GIFs, videos, audio and other non-image files are uploaded unchanged).
     const canModify = pending.files.some(isModifiableFile);
@@ -947,6 +977,11 @@ async function buildApprovalPayload(pending, extra = {}) {
 
     const buttonsRow = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
+            .setCustomId(`upload:approve:${pending.id}`)
+            .setLabel("Approve upload")
+            .setStyle(ButtonStyle.Success)
+            .setDisabled(isBlocked),
+        new ButtonBuilder()
             .setCustomId(`upload:rename:${pending.id}`)
             .setLabel("Rename file")
             .setStyle(ButtonStyle.Secondary),
@@ -954,10 +989,6 @@ async function buildApprovalPayload(pending, extra = {}) {
             .setCustomId(`upload:categories:${pending.id}`)
             .setLabel("Add categories")
             .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-            .setCustomId(`upload:approve:${pending.id}`)
-            .setLabel("Approve upload")
-            .setStyle(ButtonStyle.Success),
         new ButtonBuilder()
             .setCustomId(`upload:deny:${pending.id}`)
             .setLabel("Cancel")
@@ -1432,6 +1463,7 @@ async function loginToWiki(wikiKey, wikiConfig) {
 }
 
 const SESSION_TTL_MS = UPLOAD?.sessionTtlMs ?? 10 * 60 * 1000;
+const TITLEBLACKLIST_TTL_MS = 10 * 60 * 1000;
 
 async function getWikiSession(wikiKey, wikiConfig, force = false) {
     const cached = sessionCache.get(wikiKey);
@@ -1441,6 +1473,77 @@ async function getWikiSession(wikiKey, wikiConfig, force = false) {
     const session = await loginToWiki(wikiKey, wikiConfig);
     sessionCache.set(wikiKey, session);
     return session;
+}
+
+/**
+ * Parses MediaWiki:Titleblacklist (and whitelist) text into RegExp objects.
+ * Each non-comment line is a rule; rules may be wrapped in /.../ with flags.
+ */
+function parseTitleBlacklistLines(text) {
+    const regexes = [];
+    for (const line of String(text || "").split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        let pattern = trimmed;
+        let flags = "";
+        if (pattern.startsWith("/") && pattern.length > 1) {
+            const lastSlash = pattern.lastIndexOf("/");
+            if (lastSlash > 0) {
+                flags = pattern.slice(lastSlash + 1);
+                pattern = pattern.slice(1, lastSlash);
+            }
+        }
+        try {
+            regexes.push(new RegExp(pattern, flags));
+        } catch (err) {
+            console.warn("Invalid titleblacklist rule:", trimmed, err.message);
+        }
+    }
+    return regexes;
+}
+
+/**
+ * Fetches MediaWiki:Titleblacklist and MediaWiki:Titleblacklistwhitelist for a
+ * wiki, cached per wiki key. Fails open (empty lists) on error.
+ */
+async function fetchTitleBlacklist(wikiKey) {
+    const wikiConfig = WIKIS[wikiKey];
+    if (!wikiConfig) return { blacklist: [], whitelist: [] };
+
+    const now = Date.now();
+    const cached = titleBlacklistCache.get(wikiKey);
+    if (cached && now - cached.fetchedAt < TITLEBLACKLIST_TTL_MS) return cached;
+
+    let data;
+    try {
+        data = await apiGet(wikiConfig.apiEndpoint, {
+            action: "query",
+            meta: "siteinfo",
+            siprop: "titleblacklist|titleblacklistwhitelist"
+        }, new CookieJar());
+    } catch (err) {
+        console.warn(`Could not load titleblacklist for ${wikiConfig.name}:`, err.message);
+        return { blacklist: [], whitelist: [] };
+    }
+
+    const general = data.query?.general || {};
+    const entry = {
+        blacklist: parseTitleBlacklistLines(general.titleblacklist),
+        whitelist: parseTitleBlacklistLines(general.titleblacklistwhitelist),
+        fetchedAt: now
+    };
+    titleBlacklistCache.set(wikiKey, entry);
+    return entry;
+}
+
+/**
+ * Whether a full page title (e.g. "File:foo.png") is blocked by the wiki's
+ * title blacklist, unless it also matches the whitelist.
+ */
+async function isTitleBlacklisted(wikiKey, title) {
+    const { blacklist, whitelist } = await fetchTitleBlacklist(wikiKey);
+    if (whitelist.some(regex => regex.test(title))) return false;
+    return blacklist.some(regex => regex.test(title));
 }
 
 async function performUpload(session, wikiConfig, wikiKey, file, pending) {
@@ -1610,81 +1713,122 @@ async function processAndUpload(pending) {
     return results;
 }
 
+/**
+ * Builds action rows of link buttons for successful uploads, grouped into one
+ * container — no images, like the multi-page results in interactions.js.
+ * Max 5 buttons per row, max 25 buttons.
+ */
+function buildUploadResultButtonRows(results) {
+    const rows = [];
+    for (let index = 0; index < results.length && index < 25; index += 5) {
+        const row = new ActionRowBuilder();
+        for (const result of results.slice(index, index + 5)) {
+            const wikiConfig = WIKIS[result.wikiKey];
+            const button = new ButtonBuilder()
+                .setLabel(String(result.filename).slice(0, 80))
+                .setStyle(ButtonStyle.Link)
+                .setURL(result.pageUrl);
+            if (wikiConfig?.emoji) {
+                try { button.setEmoji(wikiConfig.emoji); } catch (err) {}
+            }
+            row.addComponents(button);
+        }
+        rows.push(row);
+    }
+    return rows;
+}
+
 async function sendUploadResults(interaction, pending, results) {
     // Successful uploads, deduped by filename.
     const okResults = results.filter(result => result.ok && result.filename && result.pageUrl);
 
-    // Resolve the on-wiki file URL for each uploaded file.
-    const fileUrls = new Map();
-    for (const result of okResults) {
-        const key = `${result.wikiKey}:${result.filename}`;
-        if (fileUrls.has(key)) continue;
-        try {
-            fileUrls.set(key, await getWikiFileUrl(result.wikiKey, result.filename));
-        } catch (err) {
-            console.warn(`Could not resolve file URL for ${result.filename} on ${result.wikiKey}:`, err.message);
-        }
-    }
-
-    // Build a container per unique uploaded file, reusing functions/file.js.
-    const containers = [];
+    // Unique successful uploads (by filename).
+    const uniqueOk = [];
     const seenFilenames = new Set();
     for (const result of okResults) {
         if (seenFilenames.has(result.filename)) continue;
         seenFilenames.add(result.filename);
-        const url = fileUrls.get(`${result.wikiKey}:${result.filename}`);
-        if (!url) continue;
-        const mime = (result.file && result.file.mime) || "";
-        const wikiConfig = WIKIS[result.wikiKey];
-        if (!wikiConfig) continue;
-        const title = `File:${result.filename}`;
-        containers.push(buildFileContainer(url, mime, title, wikiConfig));
+        uniqueOk.push(result);
     }
 
-    // Edit the public "loading!" message into the success message. Components v2
-    // messages cannot use `content`, so the header is a top-level Text Display,
-    // followed by one container per uploaded file.
     const wikiNames = pending.targetWikiKeys.map(k => WIKIS[k]?.name || k).join(", ");
-    const header = new TextDisplayBuilder().setContent(`@${pending.username} uploaded a file to the ${wikiNames}!`);
+    const header = new TextDisplayBuilder().setContent(`@${pending.username} uploaded ${uniqueOk.length} file${uniqueOk.length === 1 ? "" : "s"} to the ${wikiNames}!`);
+
     let message = null;
     if (pending.loadingMessage) {
-        message = await pending.loadingMessage.edit({
-            content: "",
-            components: [header, ...containers],
-            flags: MessageFlags.IsComponentsV2,
-            allowedMentions: { parse: [], repliedUser: false }
-        }).catch(() => null);
-    }
+        if (uniqueOk.length > 1) {
+            // Group multiple successful uploads into one container: header +
+            // link buttons only, no images.
+            const container = new ContainerBuilder();
+            container.addTextDisplayComponents(header);
 
-    // If the loading message could not be edited, fall back to the ephemeral
-    // reply with the results summary.
-    if (!message) {
-        const lines = ["## Upload results"];
-        if (pending.modifications.length > 0) {
-            lines.push(`-# Applied: ${pending.modifications.map(v => MODIFICATION_LABELS.get(v) || v).join(", ")}`);
-        }
-        for (const wikiKey of pending.targetWikiKeys) {
-            const wikiConfig = WIKIS[wikiKey];
-            if (!wikiConfig) continue;
-            const wikiResults = results.filter(result => result.wikiKey === wikiKey);
-            const successCount = wikiResults.filter(result => result.ok).length;
-            lines.push("", `**${wikiConfig.name}** — ${successCount}/${wikiResults.length} uploaded`);
-            for (const result of wikiResults) {
-                if (result.ok) {
-                    lines.push(`- ✅ [${result.filename}](${result.pageUrl})`);
-                } else {
-                    lines.push(`- ❌ \`${result.file.filename}\` — ${result.error}`);
+            const failed = results.filter(result => !result.ok);
+            if (failed.length > 0) {
+                const names = failed.map(result => `\`${result.file.filename}\``).join(", ");
+                container.addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# Failed to upload: ${names}`));
+            }
+
+            for (const row of buildUploadResultButtonRows(uniqueOk)) {
+                container.addActionRowComponents(row);
+            }
+
+            message = await pending.loadingMessage.edit({
+                content: "",
+                components: [container],
+                flags: MessageFlags.IsComponentsV2,
+                allowedMentions: { parse: [], repliedUser: false }
+            }).catch(() => null);
+        } else if (uniqueOk.length === 1) {
+            const result = uniqueOk[0];
+            const wikiConfig = WIKIS[result.wikiKey];
+            if (wikiConfig) {
+                try {
+                    // Resolve the direct file URL for the media gallery preview.
+                    const url = await getWikiFileUrl(result.wikiKey, result.filename);
+                    const mime = (result.file && result.file.mime) || "";
+                    const title = `File:${result.filename}`;
+                    message = await pending.loadingMessage.edit({
+                        content: "",
+                        components: [header, buildFileContainer(url, mime, title, wikiConfig)],
+                        flags: MessageFlags.IsComponentsV2,
+                        allowedMentions: { parse: [], repliedUser: false }
+                    }).catch(() => null);
+                } catch (err) {
+                    console.warn(`Could not resolve file URL for ${result.filename}:`, err.message);
                 }
             }
         }
-        const chunks = chunkLines(lines, 1900);
-        await interaction.editReply(buildNoticePayload(chunks[0])).catch(() => {});
-        for (const chunk of chunks.slice(1)) {
-            await interaction.followUp({
-                content: chunk,
-                flags: MessageFlags.Ephemeral,
-                allowedMentions: { parse: [], repliedUser: false }
-            }).catch(() => {});
+
+        // If the loading message could not be edited (or nothing built),
+        // fall back to the ephemeral reply with the results summary.
+        if (!message) {
+            const lines = ["## Upload results"];
+            if (pending.modifications.length > 0) {
+                lines.push(`-# Applied: ${pending.modifications.map(v => MODIFICATION_LABELS.get(v) || v).join(", ")}`);
+            }
+            for (const wikiKey of pending.targetWikiKeys) {
+                const wikiConfig = WIKIS[wikiKey];
+                if (!wikiConfig) continue;
+                const wikiResults = results.filter(result => result.wikiKey === wikiKey);
+                const successCount = wikiResults.filter(result => result.ok).length;
+                lines.push("", `**${wikiConfig.name}** — ${successCount}/${wikiResults.length} uploaded`);
+                for (const result of wikiResults) {
+                    if (result.ok) {
+                        lines.push(`- ✅ [${result.filename}](${result.pageUrl})`);
+                    } else {
+                        lines.push(`- ❌ \`${result.file.filename}\` — ${result.error}`);
+                    }
+                }
+            }
+            const chunks = chunkLines(lines, 1900);
+            await interaction.editReply(buildNoticePayload(chunks[0])).catch(() => {});
+            for (const chunk of chunks.slice(1)) {
+                await interaction.followUp({
+                    content: chunk,
+                    flags: MessageFlags.Ephemeral,
+                    allowedMentions: { parse: [], repliedUser: false }
+                }).catch(() => {});
+            }
         }
     }
 }
